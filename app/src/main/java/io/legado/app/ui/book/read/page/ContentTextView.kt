@@ -43,6 +43,7 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
         }
     }
     private var callBack: CallBack
+    var onFootnoteClickListener: ((label: String, content: String) -> Unit)? = null
     private val visibleRect = ChapterProvider.visibleRect
     val selectStart = TextPos(0, -1, -1)
     private val selectEnd = TextPos(0, -1, -1)
@@ -231,6 +232,17 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
      */
     @Suppress("UNUSED_ANONYMOUS_PARAMETER")
     fun click(x: Float, y: Float): Boolean {
+        findFootnoteColumn(x, y)?.let { column ->
+            val label = column.footnoteLabel.orEmpty()
+            val content = column.footnoteContent ?: return false
+            val listener = onFootnoteClickListener
+            if (listener != null) {
+                listener.invoke(label, content)
+            } else {
+                callBack.onFootnoteClick(label, content)
+            }
+            return true
+        }
         var handled = false
         touch(x, y) { _, textPos, textPage, textLine, column ->
             when (column) {
@@ -251,6 +263,74 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
             }
         }
         return handled
+    }
+
+    private fun findFootnoteColumn(x: Float, y: Float): TextColumn? {
+        if (!visibleRect.contains(x, y)) return null
+        val verticalSlop = footnoteVerticalSlop
+        val horizontalSlop = footnoteHorizontalSlop
+        var bestColumn: TextColumn? = null
+        var bestEdgeDistSq = Float.MAX_VALUE
+        var bestCenterDistSq = Float.MAX_VALUE
+        for (relativePos in 0..2) {
+            val relativeOffset = relativeOffset(relativePos)
+            if (relativePos > 0) {
+                if (!callBack.isScroll) break
+                if (relativePos == 1 && !pageFactory.hasNext()) break
+                if (relativePos == 2 && !pageFactory.hasNextPlus()) break
+                if (relativeOffset >= ChapterProvider.visibleHeight) break
+            }
+            val textPage = relativePage(relativePos)
+            val lines = textPage.lines
+            for (lineIndex in lines.indices) {
+                val textLine = lines[lineIndex]
+                if (textPage.doublePage) {
+                    val halfWidth = width / 2f
+                    if (textLine.isLeftLine && x > halfWidth) continue
+                    if (!textLine.isLeftLine && x < halfWidth) continue
+                }
+                val lineTopY = textLine.lineTop + relativeOffset
+                val lineBottomY = textLine.lineBottom + relativeOffset
+                if (lineBottomY <= visibleRect.top || lineTopY >= visibleRect.bottom) {
+                    continue
+                }
+                if (y < lineTopY - verticalSlop || y > lineBottomY + verticalSlop) {
+                    continue
+                }
+                val dy = when {
+                    y < lineTopY -> lineTopY - y
+                    y > lineBottomY -> y - lineBottomY
+                    else -> 0f
+                }
+                val lineCenterY = (lineTopY + lineBottomY) * 0.5f
+                val columns = textLine.columns
+                for (colIndex in columns.indices) {
+                    val column = columns[colIndex] as? TextColumn ?: continue
+                    if (column.footnoteContent == null) continue
+                    if (x < column.start - horizontalSlop || x > column.end + horizontalSlop) {
+                        continue
+                    }
+                    val dx = when {
+                        x < column.start -> column.start - x
+                        x > column.end -> x - column.end
+                        else -> 0f
+                    }
+                    val edgeDistSq = dx * dx + dy * dy
+                    val colCenterX = (column.start + column.end) * 0.5f
+                    val cdx = x - colCenterX
+                    val cdy = y - lineCenterY
+                    val centerDistSq = cdx * cdx + cdy * cdy
+                    if (edgeDistSq < bestEdgeDistSq ||
+                        (edgeDistSq == bestEdgeDistSq && centerDistSq < bestCenterDistSq)
+                    ) {
+                        bestEdgeDistSq = edgeDistSq
+                        bestCenterDistSq = centerDistSq
+                        bestColumn = column
+                    }
+                }
+            }
+        }
+        return bestColumn
     }
 
     /**
@@ -700,6 +780,8 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
             }
         }
         private val cursorWidth = 24.dpToPx()
+        private val footnoteVerticalSlop = 12.dpToPx().toFloat()
+        private val footnoteHorizontalSlop = 14.dpToPx().toFloat()
     }
 
     interface CallBack {
@@ -711,6 +793,7 @@ class ContentTextView(context: Context, attrs: AttributeSet?) : View(context, at
         fun upSelectedStart(x: Float, y: Float, top: Float)
         fun upSelectedEnd(x: Float, y: Float)
         fun onImageLongPress(x: Float, y: Float, src: String)
+        fun onFootnoteClick(label: String, content: String) {}
         fun onCancelSelect()
         fun onLongScreenshotTouchEvent(event: MotionEvent): Boolean
     }

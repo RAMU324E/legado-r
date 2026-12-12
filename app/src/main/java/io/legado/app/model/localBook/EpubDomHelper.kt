@@ -1,5 +1,6 @@
 package io.legado.app.model.localBook
 
+import io.legado.app.help.book.FootnoteText
 import io.legado.app.help.book.RubyText
 import okio.ByteString.Companion.decodeBase64
 import org.jsoup.nodes.Element
@@ -20,6 +21,31 @@ object EpubDomHelper {
     )
     private val imgTagRegex = Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val voidOrMediaTags = setOf("img", "image", "br", "hr", "svg")
+    private val footnoteIdRegex = Regex(
+        "^(?:fn|note|ftn|endnote|footnote|comment|n)[-_]?\\d+",
+        RegexOption.IGNORE_CASE
+    )
+    private val footnoteFileHintRegex = Regex(
+        "(?:note|footnote|endnote|comment|fn)",
+        RegexOption.IGNORE_CASE
+    )
+    private val backlinkTextRegex = Regex(
+        "^(?:[↩↵↑▲▴⇧^←⬅][\\uFE0E\\uFE0F]?|\\[?返回\\]?|\\[?back\\]?|top)$",
+        RegexOption.IGNORE_CASE
+    )
+    private val whitespaceRegex = Regex("\\s+")
+    private val footnoteClassKeywords = listOf(
+        "noteref", "footnote", "endnote", "note-ref", "duokan-footnote"
+    )
+    private val backlinkClassKeywords = listOf(
+        "backlink", "backref", "footnote-back", "reversefootnote"
+    )
+    private val inlineAnchorTags = setOf("a", "span", "sup", "sub", "b", "i", "em", "strong")
+    private val footnoteBlockTags = setOf(
+        "p", "div", "li", "aside", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6",
+        "tr", "dd", "dt", "section", "article", "pre", "hr"
+    )
+    private const val MAX_FOOTNOTE_CONTAINER_TEXT = 2000
 
     /**
      * Checks whether a spine resource is genuinely a cover/titlepage wrapper rather than a story
@@ -267,6 +293,423 @@ object EpubDomHelper {
     }
 
     /**
+     * Detects EPUB2/EPUB3 footnote reference links inside [doc], resolves their target notes
+     * (same-document, optional [fallbackSameDoc] for sliced chapters, or cross-file via
+     * [externalDocLoader]), replaces each reference inline with [FootnoteText]-encoded text,
+     * and removes resolved in-document footnote `<aside>` elements to prevent bottom duplication.
+     */
+    fun encodeFootnotes(
+        doc: Element,
+        currentHref: String = "",
+        externalDocLoader: ((resolvedHref: String) -> Element?)? = null,
+        fallbackSameDoc: Element? = null,
+    ) {
+        val links = doc.select("a[href]")
+        if (links.isEmpty()) return
+
+        val normalizedCurrentHref = if (currentHref.isNotBlank()) {
+            decodeUriPath(currentHref.substringBefore('#').substringBefore('?'))
+                .replace('\\', '/')
+                .trimStart('/')
+        } else {
+            ""
+        }
+        val asidesToRemove = ArrayList<Element>()
+        val resolvedContainers = ArrayList<Element>()
+
+        for (link in links) {
+            if (link.parent() == null) continue
+            if (isInsideFootnoteContainer(link)) continue
+            if (isBacklinkElement(link)) continue
+            if (resolvedContainers.any { it === link || isAncestorElement(it, link) }) continue
+
+            val rawHref = link.attr("href").trim()
+            if (rawHref.isEmpty()
+                || rawHref.startsWith("http://", ignoreCase = true)
+                || rawHref.startsWith("https://", ignoreCase = true)
+                || rawHref.startsWith("mailto:", ignoreCase = true)
+                || rawHref.startsWith("javascript:", ignoreCase = true)
+                || rawHref.startsWith("data:", ignoreCase = true)
+            ) {
+                continue
+            }
+            val hashIndex = rawHref.indexOf('#')
+            if (hashIndex < 0) continue
+            val filePart = rawHref.substring(0, hashIndex).trim()
+            val fragmentId = rawHref.substring(hashIndex + 1).trim()
+            if (fragmentId.isEmpty()) continue
+
+            val isExplicitNoteRef = hasEpubType(link, "noteref") || hasRole(link, "doc-noteref")
+            val anchorText = extractAnchorDisplayText(link)
+            if (!isExplicitNoteRef) {
+                if (anchorText.length > 16) continue
+                if (anchorText.isNotEmpty() && backlinkTextRegex.matches(anchorText)) continue
+            }
+
+            val hasFootnoteClass = hasFootnoteClassKeyword(link)
+            val isInOrHasSup = hasAncestorTag(link, "sup", maxDepth = 2) || link.selectFirst("sup") != null
+            val decodedFragment = decodeUriPath(fragmentId)
+            val matchesNoteId = footnoteIdRegex.containsMatchIn(fragmentId)
+                || (decodedFragment != fragmentId && footnoteIdRegex.containsMatchIn(decodedFragment))
+            val isStrongCandidate = isExplicitNoteRef || hasFootnoteClass || isInOrHasSup || matchesNoteId
+
+            val resolvedFileHref = if (filePart.isEmpty()) {
+                normalizedCurrentHref
+            } else {
+                resolveRelativeHref(currentHref, filePart).trimStart('/')
+            }
+            val isSameFile = filePart.isEmpty()
+                || (normalizedCurrentHref.isNotEmpty()
+                    && resolvedFileHref.equals(normalizedCurrentHref, ignoreCase = true))
+
+            if (!isStrongCandidate && !isSameFile) {
+                val hasFileHint = footnoteFileHintRegex.containsMatchIn(resolvedFileHref)
+                val isShortOrIcon = anchorText.length <= 6
+                if (!hasFileHint && !isShortOrIcon) continue
+            }
+
+            var targetInCurrentDoc = false
+            val targetEl: Element? = if (isSameFile) {
+                val inDoc = findAnchorElement(doc, fragmentId)
+                if (inDoc != null) {
+                    targetInCurrentDoc = true
+                    inDoc
+                } else {
+                    fallbackSameDoc?.let { findAnchorElement(it, fragmentId) }
+                }
+            } else {
+                externalDocLoader?.invoke(resolvedFileHref)?.let { extDoc ->
+                    findAnchorElement(extDoc, fragmentId)
+                }
+            }
+            if (targetEl == null || targetEl === link || isAncestorElement(targetEl, link)) continue
+
+            val container = resolveFootnoteContainer(targetEl, link) ?: continue
+            if (!isStrongCandidate && !isFootnoteContainer(targetEl) && !isFootnoteContainer(container)) {
+                continue
+            }
+
+            val displayLabel = anchorText.ifBlank { "[注]" }
+            val noteText = extractFootnoteText(container, link, anchorText)
+            if (noteText.isBlank()) continue
+
+            val encoded = FootnoteText.encode(displayLabel, noteText)
+            val parent = link.parent()
+            val replaceTarget = if (parent != null
+                && parent.tagName().equals("sup", ignoreCase = true)
+                && isSoleMeaningfulChild(parent, link)
+            ) {
+                parent
+            } else {
+                link
+            }
+            replaceTarget.replaceWith(TextNode(encoded))
+
+            if (targetInCurrentDoc) {
+                if (resolvedContainers.none { it === container }) {
+                    resolvedContainers.add(container)
+                }
+                if (container.tagName().equals("aside", ignoreCase = true)
+                    && isFootnoteContainer(container)
+                    && asidesToRemove.none { it === container }
+                ) {
+                    asidesToRemove.add(container)
+                }
+            }
+        }
+
+        for (aside in asidesToRemove) {
+            if (aside.parent() != null) {
+                aside.remove()
+            }
+        }
+    }
+
+    private fun hasEpubType(el: Element, vararg types: String): Boolean {
+        val raw = el.attr("epub:type").trim()
+        if (raw.isEmpty()) return false
+        val tokens = raw.lowercase(Locale.ROOT).split(whitespaceRegex)
+        return types.any { it in tokens }
+    }
+
+    private fun hasRole(el: Element, vararg roles: String): Boolean {
+        val raw = el.attr("role").trim()
+        if (raw.isEmpty()) return false
+        val tokens = raw.lowercase(Locale.ROOT).split(whitespaceRegex)
+        return roles.any { it in tokens }
+    }
+
+    private fun isFootnoteContainer(el: Element): Boolean {
+        if (hasRole(el, "doc-footnote", "doc-endnote")) return true
+        if (hasEpubType(el, "footnote", "endnote", "rearnote")) return true
+        if (el.tagName().equals("aside", ignoreCase = true) && hasEpubType(el, "note")) {
+            return true
+        }
+        return false
+    }
+
+    private fun isInsideFootnoteContainer(el: Element): Boolean {
+        var cur = el.parent()
+        while (cur != null) {
+            if (isFootnoteContainer(cur)) return true
+            cur = cur.parent()
+        }
+        return false
+    }
+
+    private fun isBacklinkElement(el: Element): Boolean {
+        if (hasEpubType(el, "backlink") || hasRole(el, "doc-backlink")) return true
+        val cls = el.className().lowercase(Locale.ROOT)
+        if (cls.isNotEmpty() && backlinkClassKeywords.any { cls.contains(it) }) return true
+        return false
+    }
+
+    private fun hasFootnoteClassKeyword(el: Element): Boolean {
+        val cls = el.className().lowercase(Locale.ROOT)
+        if (cls.isEmpty()) return false
+        if (backlinkClassKeywords.any { cls.contains(it) }) return false
+        return footnoteClassKeywords.any { cls.contains(it) }
+    }
+
+    private fun hasAncestorTag(el: Element, tagName: String, maxDepth: Int): Boolean {
+        var cur = el.parent()
+        var depth = 0
+        while (cur != null && depth < maxDepth) {
+            if (cur.tagName().equals(tagName, ignoreCase = true)) return true
+            cur = cur.parent()
+            depth++
+        }
+        return false
+    }
+
+    private fun isAncestorElement(ancestor: Element, target: Element): Boolean {
+        var cur = target.parent()
+        while (cur != null) {
+            if (cur === ancestor) return true
+            cur = cur.parent()
+        }
+        return false
+    }
+
+    private fun isSoleMeaningfulChild(parent: Element, child: Element): Boolean {
+        for (node in parent.childNodes()) {
+            if (node === child) continue
+            if (node is TextNode && node.wholeText.isBlank()) continue
+            return false
+        }
+        return true
+    }
+
+    private fun extractAnchorDisplayText(link: Element): String {
+        val clone = link.clone()
+        clone.select("rt, rp").remove()
+        return clone.text().replace(whitespaceRegex, " ").trim()
+    }
+
+    private fun resolveFootnoteContainer(targetEl: Element, refLink: Element): Element? {
+        val tag = targetEl.tagName().lowercase(Locale.ROOT)
+        val container: Element? = if (tag in inlineAnchorTags) {
+            var cur = targetEl.parent()
+            var found: Element? = null
+            while (cur != null
+                && !cur.tagName().equals("body", ignoreCase = true)
+                && !cur.tagName().equals("html", ignoreCase = true)
+            ) {
+                val curTag = cur.tagName().lowercase(Locale.ROOT)
+                if (curTag == "aside" || curTag == "li" || curTag == "dd") {
+                    found = cur
+                    break
+                }
+                if (curTag == "p") {
+                    val parent = cur.parent()
+                    val parentTag = parent?.tagName()?.lowercase(Locale.ROOT)
+                    found = when {
+                        parent != null && isFootnoteContainer(parent) -> parent
+                        parentTag == "li" && parent.children().firstOrNull() === cur -> parent
+                        else -> cur
+                    }
+                    break
+                }
+                if (curTag == "div") {
+                    if (targetEl.text().isBlank() && targetEl.parent() === cur) {
+                        val blockChildCount = cur.children().count {
+                            it.tagName().lowercase(Locale.ROOT) in footnoteBlockTags
+                        }
+                        val next = targetEl.nextElementSibling()
+                        val nextTag = next?.tagName()?.lowercase(Locale.ROOT)
+                        if (blockChildCount > 1
+                            && next != null
+                            && (nextTag == "p" || nextTag == "aside" || nextTag == "li" || nextTag == "div")
+                            && next.text().trim().length in 1..MAX_FOOTNOTE_CONTAINER_TEXT
+                        ) {
+                            found = next
+                            break
+                        }
+                    }
+                    val textLen = cur.text().trim().length
+                    if (textLen in 1..MAX_FOOTNOTE_CONTAINER_TEXT) {
+                        found = cur
+                    }
+                    break
+                }
+                cur = cur.parent()
+            }
+            if (found == null) {
+                val next = targetEl.nextElementSibling()
+                val nextTag = next?.tagName()?.lowercase(Locale.ROOT)
+                if (next != null
+                    && (nextTag == "p" || nextTag == "aside" || nextTag == "li" || nextTag == "div")
+                    && next.text().trim().length in 1..MAX_FOOTNOTE_CONTAINER_TEXT
+                ) {
+                    found = next
+                }
+            }
+            found
+        } else if (tag == "body" || tag == "html") {
+            null
+        } else if (tag == "div" || tag == "section") {
+            if (isFootnoteContainer(targetEl) || targetEl.text().trim().length <= MAX_FOOTNOTE_CONTAINER_TEXT) {
+                targetEl
+            } else {
+                null
+            }
+        } else {
+            val parent = targetEl.parent()
+            if (tag == "p" && parent != null && isFootnoteContainer(parent)) parent else targetEl
+        }
+
+        if (container == null) return null
+        if (container === refLink || isAncestorElement(container, refLink)) return null
+        return container
+    }
+
+    private fun extractFootnoteText(
+        container: Element,
+        refLink: Element,
+        refLabel: String,
+    ): String {
+        val clone = container.clone()
+        clone.select("rt, rp, script, style").remove()
+
+        val refIds = HashSet<String>(2)
+        refLink.id().trim().takeIf { it.isNotEmpty() }?.let {
+            refIds.add(it)
+            refIds.add(decodeUriPath(it))
+        }
+        refLink.attr("name").trim().takeIf { it.isNotEmpty() }?.let {
+            refIds.add(it)
+            refIds.add(decodeUriPath(it))
+        }
+        refLink.parent()?.takeIf { it.tagName().equals("sup", ignoreCase = true) }
+            ?.id()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                refIds.add(it)
+                refIds.add(decodeUriPath(it))
+            }
+
+        for (a in clone.select("a")) {
+            val aText = a.text().trim()
+            val isBacklinkMarker = aText.isNotEmpty() && backlinkTextRegex.matches(aText)
+            val aHref = a.attr("href").trim()
+            val aFrag = if (aHref.contains('#')) aHref.substringAfter('#').trim() else ""
+            val pointsBackToRef = aFrag.isNotEmpty() && refIds.isNotEmpty()
+                && (aFrag in refIds || decodeUriPath(aFrag) in refIds)
+            val isBacklinkRole = isBacklinkElement(a)
+            if (isBacklinkMarker || (aText.length <= 16 && (pointsBackToRef || isBacklinkRole))) {
+                a.remove()
+            }
+        }
+
+        val rawText = extractBlockPreservingText(clone)
+        var cleaned = rawText.trim()
+        if (cleaned.isNotEmpty() && refLabel.isNotEmpty()) {
+            val stripped = stripLeadingFootnoteLabel(cleaned, refLabel)
+            if (stripped.isNotBlank()) {
+                cleaned = stripped
+            }
+        }
+        return cleaned
+    }
+
+    private fun extractBlockPreservingText(root: Element): String {
+        val sb = StringBuilder()
+
+        fun appendNewlineIfNeeded() {
+            while (sb.isNotEmpty() && sb[sb.lastIndex] == ' ') {
+                sb.setLength(sb.length - 1)
+            }
+            if (sb.isNotEmpty() && sb[sb.lastIndex] != '\n') {
+                sb.append('\n')
+            }
+        }
+
+        fun walk(node: Node) {
+            when (node) {
+                is TextNode -> {
+                    val normalized = node.wholeText.replace(whitespaceRegex, " ")
+                    if (normalized.isEmpty()) return
+                    if (normalized == " ") {
+                        if (sb.isNotEmpty() && sb[sb.lastIndex] != ' ' && sb[sb.lastIndex] != '\n') {
+                            sb.append(' ')
+                        }
+                        return
+                    }
+                    val startTrimmed = if (sb.isEmpty() || sb[sb.lastIndex] == '\n' || sb[sb.lastIndex] == ' ') {
+                        normalized.trimStart(' ')
+                    } else {
+                        normalized
+                    }
+                    sb.append(startTrimmed)
+                }
+
+                is Element -> {
+                    val tag = node.tagName().lowercase(Locale.ROOT)
+                    if (tag == "br") {
+                        appendNewlineIfNeeded()
+                        return
+                    }
+                    val isBlock = tag in footnoteBlockTags
+                    if (isBlock) {
+                        appendNewlineIfNeeded()
+                    }
+                    for (child in node.childNodes()) {
+                        walk(child)
+                    }
+                    if (isBlock) {
+                        appendNewlineIfNeeded()
+                    }
+                }
+            }
+        }
+
+        walk(root)
+        return sb.toString().trim()
+    }
+
+    private fun stripLeadingFootnoteLabel(text: String, refLabel: String): String {
+        if (!text.startsWith(refLabel)) return text
+        var rest = text.substring(refLabel.length)
+        if (rest.isEmpty()) return text
+        val lastLabelChar = refLabel[refLabel.lastIndex]
+        val isAlnumLabel = lastLabelChar.isLetterOrDigit()
+        val firstRestChar = rest[0]
+        if (isAlnumLabel) {
+            val isClosingBracket = firstRestChar in charArrayOf(')', '）', ']', '】')
+            val isDelimiter = firstRestChar.isWhitespace()
+                || isClosingBracket
+                || firstRestChar in charArrayOf('.', '．', ':', '：', '、')
+            if (!isDelimiter) {
+                return text
+            }
+            if (isClosingBracket) {
+                rest = rest.substring(1)
+            }
+        }
+        return rest.trimStart { ch ->
+            ch.isWhitespace() || ch in charArrayOf('.', '．', ':', '：', '、')
+        }
+    }
+
+    /**
      * Decodes HTML entities in text segments while keeping <img src="..."> tags untouched.
      */
     fun unescapeTextKeepingImgTags(formatted: String): String {
@@ -440,8 +883,8 @@ object EpubDomHelper {
         ) {
             return src
         }
-        val cleanSrc = decodeUriPath(src.substringBefore('#').substringBefore('?'))
-        val cleanBase = decodeUriPath(baseHref.substringBefore('#').substringBefore('?'))
+        val cleanSrc = decodeUriPath(src.substringBefore('#').substringBefore('?')).replace('\\', '/')
+        val cleanBase = decodeUriPath(baseHref.substringBefore('#').substringBefore('?')).replace('\\', '/')
         val segments = ArrayDeque<String>()
         if (!cleanSrc.startsWith("/")) {
             val baseDir = cleanBase.substringBeforeLast('/', "")

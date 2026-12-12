@@ -165,8 +165,18 @@ object Restore {
         fileToListT<TxtTocRule>(path, "txtTocRule.json")?.let {
             appDb.txtTocRuleDao.insert(*it.toTypedArray())
         }
-        fileToListT<HttpTTS>(path, "httpTTS.json")?.let {
-            appDb.httpTTSDao.insert(*it.toTypedArray())
+        File(path, "httpTTS.json").takeIf {
+            it.exists()
+        }?.runCatching {
+            var json = readText()
+            if (!json.isJsonArray()) {
+                json = aes.decryptStr(json)
+            }
+            GSON.fromJsonArray<HttpTTS>(json).getOrNull()?.let {
+                appDb.httpTTSDao.insert(*it.toTypedArray())
+            }
+        }?.onFailure {
+            AppLog.put("恢复在线朗读引擎出错\n${it.localizedMessage}", it)
         }
         fileToListT<DictRule>(path, "dictRule.json")?.let {
             appDb.dictRuleDao.insert(*it.toTypedArray())

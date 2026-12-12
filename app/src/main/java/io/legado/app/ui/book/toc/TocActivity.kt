@@ -133,7 +133,10 @@ class TocActivity : VMBaseActivity<ActivityChapterListBinding, TocViewModel>(),
     override fun onCompatOptionsItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
             R.id.menu_toc_regex -> showDialogFragment(
-                TxtTocRuleDialog(viewModel.bookData.value?.tocUrl)
+                TxtTocRuleDialog(
+                    viewModel.bookData.value?.tocUrl,
+                    viewModel.bookData.value?.bookUrl
+                )
             )
 
             R.id.menu_split_long_chapter -> {

@@ -3,6 +3,8 @@ package io.legado.app.ui.book.read
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -14,7 +16,12 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -64,6 +71,8 @@ import io.legado.app.lib.dialogs.selector
 import io.legado.app.lib.theme.UiStyleHelper
 import io.legado.app.lib.theme.accentColor
 import io.legado.app.lib.theme.backgroundColor
+import io.legado.app.lib.theme.getPrimaryTextColor
+import io.legado.app.lib.theme.getSecondaryTextColor
 import io.legado.app.lib.theme.secondaryTextColor
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
@@ -108,6 +117,7 @@ import io.legado.app.ui.replace.edit.ReplaceEditActivity
 import io.legado.app.ui.widget.PopupAction
 import io.legado.app.ui.widget.dialog.PhotoDialog
 import io.legado.app.utils.ACache
+import io.legado.app.utils.ColorUtils
 import io.legado.app.utils.Debounce
 import io.legado.app.utils.LogUtils
 import io.legado.app.utils.NetworkUtils
@@ -129,6 +139,7 @@ import io.legado.app.utils.navigationBarGravity
 import io.legado.app.utils.observeEvent
 import io.legado.app.utils.observeEventSticky
 import io.legado.app.utils.postEvent
+import io.legado.app.utils.sendToClip
 import io.legado.app.utils.showDialogFragment
 import io.legado.app.utils.showHelp
 import io.legado.app.utils.startActivity
@@ -276,6 +287,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
     private var justInitData: Boolean = false
     private var syncDialog: AlertDialog? = null
+    private var footnoteDialog: AlertDialog? = null
     private val backPressedCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
             if (isShowingSearchResult) {
@@ -632,7 +644,7 @@ class ReadBookActivity : BaseReadBookActivity(),
 
             R.id.menu_log -> showDialogFragment<AppLogDialog>()
             R.id.menu_toc_regex -> showDialogFragment(
-                TxtTocRuleDialog(ReadBook.book?.tocUrl)
+                TxtTocRuleDialog(ReadBook.book?.tocUrl, ReadBook.book?.bookUrl)
             )
 
             R.id.menu_reverse_content -> ReadBook.book?.let {
@@ -1509,6 +1521,187 @@ class ReadBookActivity : BaseReadBookActivity(),
         )
     }
 
+    override fun onFootnoteClick(label: String, content: String) {
+        if (isFinishing || isDestroyed) return
+        val trimmedContent = content.trim()
+        if (trimmedContent.isEmpty()) return
+        footnoteDialog?.dismiss()
+        UiStyleHelper.performLightHaptic(binding.readView)
+
+        val isEInk = AppConfig.isEInkMode
+        val surface = if (isEInk) Color.WHITE else UiStyleHelper.cardSurfaceColor(backgroundColor)
+        val isSurfaceLight = ColorUtils.isColorLight(surface)
+        val titleColor = if (isEInk) Color.BLACK else getPrimaryTextColor(isSurfaceLight)
+        val bodyColor = if (isEInk) Color.BLACK else getPrimaryTextColor(isSurfaceLight)
+        val copyColor = if (isEInk) Color.BLACK else getSecondaryTextColor(isSurfaceLight)
+        val closeColor = if (isEInk) Color.BLACK else accentColor
+        val dividerColor = UiStyleHelper.hairlineColor(surface)
+        val maxBodyHeight = (resources.displayMetrics.heightPixels * 0.45f).toInt().coerceAtLeast(160.dpToPx())
+
+        var dialogRef: AlertDialog? = null
+
+        val cardView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiStyleHelper.createRoundedCardDrawable(surface, 20f, withStroke = true)
+            setPadding(20.dpToPx(), 18.dpToPx(), 20.dpToPx(), 12.dpToPx())
+
+            val titleView = TextView(this@ReadBookActivity).apply {
+                text = if (label.isNotBlank()) "注释 $label" else "注释"
+                textSize = 16f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(titleColor)
+            }
+            addView(
+                titleView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = 12.dpToPx()
+                }
+            )
+
+            val divider = View(this@ReadBookActivity).apply {
+                setBackgroundColor(dividerColor)
+            }
+            addView(
+                divider,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    1
+                ).apply {
+                    bottomMargin = 14.dpToPx()
+                }
+            )
+
+            val scrollView = object : ScrollView(this@ReadBookActivity) {
+                override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                    val parentMode = MeasureSpec.getMode(heightMeasureSpec)
+                    val targetHeight = if (parentMode != MeasureSpec.UNSPECIFIED) {
+                        minOf(maxBodyHeight, MeasureSpec.getSize(heightMeasureSpec))
+                    } else {
+                        maxBodyHeight
+                    }
+                    val cappedSpec = MeasureSpec.makeMeasureSpec(targetHeight, MeasureSpec.AT_MOST)
+                    super.onMeasure(widthMeasureSpec, cappedSpec)
+                }
+            }.apply {
+                isVerticalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                val bodyView = TextView(this@ReadBookActivity).apply {
+                    text = trimmedContent
+                    textSize = 15f
+                    setLineSpacing(0f, 1.5f)
+                    setTextColor(bodyColor)
+                    setTextIsSelectable(true)
+                }
+                addView(
+                    bodyView,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            addView(
+                scrollView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+
+            val actionRow = LinearLayout(this@ReadBookActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+
+                val btnCopy = TextView(this@ReadBookActivity).apply {
+                    text = "复制"
+                    textSize = 14.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(copyColor)
+                    gravity = Gravity.CENTER
+                    minHeight = 40.dpToPx()
+                    setPadding(16.dpToPx(), 8.dpToPx(), 16.dpToPx(), 8.dpToPx())
+                    setOnClickListener {
+                        sendToClip(trimmedContent)
+                        dialogRef?.dismiss()
+                    }
+                    UiStyleHelper.applyPressFeedback(this, 0.95f)
+                }
+                addView(
+                    btnCopy,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+
+                val btnClose = TextView(this@ReadBookActivity).apply {
+                    text = "关闭"
+                    textSize = 14.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(closeColor)
+                    gravity = Gravity.CENTER
+                    minHeight = 40.dpToPx()
+                    setPadding(16.dpToPx(), 8.dpToPx(), 16.dpToPx(), 8.dpToPx())
+                    setOnClickListener {
+                        dialogRef?.dismiss()
+                    }
+                    UiStyleHelper.applyPressFeedback(this, 0.95f)
+                }
+                addView(
+                    btnClose,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginStart = 8.dpToPx()
+                    }
+                )
+            }
+            addView(
+                actionRow,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = 14.dpToPx()
+                }
+            )
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(cardView)
+            .setCancelable(true)
+            .create()
+        dialogRef = dialog
+        footnoteDialog = dialog
+        dialog.setOnDismissListener {
+            if (footnoteDialog === dialog) {
+                footnoteDialog = null
+            }
+        }
+        dialog.show()
+        dialog.window?.run {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            decorView.setPadding(0, 0, 0, 0)
+            val dialogWidth = (resources.displayMetrics.widthPixels * 0.88f)
+                .toInt()
+                .coerceAtMost(420.dpToPx())
+            setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+            val attr = attributes
+            if (isEInk) {
+                clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                attr.dimAmount = 0f
+                attr.windowAnimations = 0
+            } else {
+                attr.dimAmount = 0.30f
+            }
+            attributes = attr
+        }
+    }
+
     /**
      * colorSelectDialog
      */
@@ -1893,6 +2086,8 @@ class ReadBookActivity : BaseReadBookActivity(),
         tts?.clearTts()
         textActionMenu.dismiss()
         popupAction.dismiss()
+        footnoteDialog?.dismiss()
+        footnoteDialog = null
         binding.readView.onDestroy()
         ReadBook.unregister(this)
         if (!ReadBook.inBookshelf && !isChangingConfigurations) {

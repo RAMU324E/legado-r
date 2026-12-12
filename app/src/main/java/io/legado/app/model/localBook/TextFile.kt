@@ -8,17 +8,36 @@ import io.legado.app.data.entities.TxtTocRule
 import io.legado.app.exception.EmptyFileException
 import io.legado.app.help.DefaultData
 import io.legado.app.help.book.isLocalModified
+import io.legado.app.help.book.isLocalTxt
 import io.legado.app.utils.EncodingDetect
 import io.legado.app.utils.MD5Utils
 import io.legado.app.utils.StringUtils
 import io.legado.app.utils.Utf8BomUtils
+import kotlinx.coroutines.CancellationException
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.nio.charset.Charset
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.regex.Matcher
 import java.util.regex.Pattern
 import java.util.regex.PatternSyntaxException
 import kotlin.math.min
+
+data class TocPreviewResult(
+    val sampleChapterCount: Int,
+    val sampleTitles: List<String>,
+    val isFullFile: Boolean,
+    val errorMsg: String? = null,
+)
 
 class TextFile(private var book: Book) {
 
@@ -26,7 +45,70 @@ class TextFile(private var book: Book) {
     companion object {
         private val padRegex = "^[\\n\\s]+".toRegex()
         private const val txtBufferSize = 8 * 1024 * 1024
+        private const val PREVIEW_SAMPLE_BYTES = 512 * 1024
+        private const val PREVIEW_DEFAULT_TIMEOUT_MS = 1500L
         private var textFile: TextFile? = null
+        private val previewThreadCounter = AtomicInteger(1)
+
+        private val previewExecutor by lazy {
+            ThreadPoolExecutor(
+                0,
+                4,
+                30L,
+                TimeUnit.SECONDS,
+                SynchronousQueue(),
+                ThreadFactory { runnable ->
+                    Thread(runnable, "txt-toc-preview-${previewThreadCounter.getAndIncrement()}").apply {
+                        isDaemon = true
+                    }
+                }
+            )
+        }
+
+        private class PreviewAbortedException : RuntimeException()
+
+        private class BoundedCharSequence(
+            private val delegate: CharSequence,
+            private val deadlineNanos: Long,
+        ) : CharSequence {
+            private var stepCount = 0
+
+            override val length: Int
+                get() = delegate.length
+
+            override fun get(index: Int): Char {
+                if ((++stepCount and 0xFFF) == 0) {
+                    if (Thread.currentThread().isInterrupted || System.nanoTime() > deadlineNanos) {
+                        throw PreviewAbortedException()
+                    }
+                }
+                return delegate[index]
+            }
+
+            override fun subSequence(startIndex: Int, endIndex: Int): CharSequence {
+                if (Thread.currentThread().isInterrupted || System.nanoTime() > deadlineNanos) {
+                    throw PreviewAbortedException()
+                }
+                return BoundedCharSequence(delegate.subSequence(startIndex, endIndex), deadlineNanos)
+            }
+
+            override fun toString(): String = delegate.toString()
+        }
+
+        private fun readFully(
+            bis: InputStream,
+            buffer: ByteArray,
+            offset: Int = 0,
+            length: Int = buffer.size - offset
+        ): Int {
+            var totalRead = 0
+            while (totalRead < length) {
+                val read = bis.read(buffer, offset + totalRead, length - totalRead)
+                if (read == -1) break
+                totalRead += read
+            }
+            return totalRead
+        }
 
         @Synchronized
         private fun getTextFile(book: Book): TextFile {
@@ -53,6 +135,250 @@ class TextFile(private var book: Book) {
         @Synchronized
         fun clear() {
             textFile = null
+        }
+
+        /**
+         * Side-effect-free live preview of TXT chapter splitting using up to the first 512KB.
+         * Never mutates static cache, [Book] fields, or database state.
+         */
+        fun previewChapters(
+            book: Book,
+            ruleRegex: String?,
+            maxSamples: Int = 5
+        ): TocPreviewResult {
+            if (!book.isLocalTxt) {
+                return TocPreviewResult(0, emptyList(), false, "仅支持本地 TXT 书籍预览")
+            }
+            return try {
+                val rawBuffer = ByteArray(PREVIEW_SAMPLE_BYTES + 1)
+                val bytesRead = LocalBook.getBookInputStream(book).use { bis ->
+                    readFully(bis, rawBuffer)
+                }
+                if (bytesRead <= 0) {
+                    return TocPreviewResult(0, emptyList(), true)
+                }
+                val isFullFile = bytesRead <= PREVIEW_SAMPLE_BYTES
+                val sampleBytesLen = min(bytesRead, PREVIEW_SAMPLE_BYTES)
+                val detectedCharset = try {
+                    val charsetName = book.charset?.takeIf { it.isNotBlank() }
+                        ?: EncodingDetect.getEncode(rawBuffer.copyOfRange(0, sampleBytesLen))
+                    Charset.forName(charsetName)
+                } catch (_: Exception) {
+                    Charsets.UTF_8
+                }
+                val charsetName = detectedCharset.name()
+                val isUtf16 = charsetName.startsWith("UTF-16", ignoreCase = true)
+                val isUtf32 = charsetName.startsWith("UTF-32", ignoreCase = true)
+                val isUtf16Or32 = isUtf16 || isUtf32
+                var endOffset = sampleBytesLen
+                if (!isFullFile && endOffset > 0) {
+                    when {
+                        isUtf32 -> endOffset -= endOffset % 4
+                        isUtf16 -> endOffset -= endOffset % 2
+                        else -> {
+                            for (i in endOffset - 1 downTo 1) {
+                                if (rawBuffer[i] == 0x0a.toByte()) {
+                                    endOffset = i
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                var sampleText = String(
+                    rawBuffer,
+                    0,
+                    endOffset.coerceAtLeast(0),
+                    detectedCharset
+                ).removePrefix("\uFEFF")
+                if (!isFullFile && isUtf16Or32) {
+                    val lastNewline = sampleText.lastIndexOf('\n')
+                    if (lastNewline > 0) {
+                        sampleText = sampleText.substring(0, lastNewline)
+                    }
+                }
+                val fallbackCandidates = if (ruleRegex.isNullOrBlank()) {
+                    val rules = runCatching { appDb.txtTocRuleDao.enabled }.getOrNull()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: runCatching { DefaultData.txtTocRules.filter { it.enable } }
+                            .getOrDefault(emptyList())
+                    rules.map {
+                        TxtTocHelper.RuleCandidate(
+                            name = it.name,
+                            rule = it.rule,
+                            id = it.id,
+                            serialNumber = it.serialNumber
+                        )
+                    }
+                } else {
+                    null
+                }
+                previewFromText(
+                    sampleText = sampleText,
+                    ruleRegex = ruleRegex,
+                    maxSamples = maxSamples,
+                    isFullFile = isFullFile,
+                    fallbackCandidates = fallbackCandidates
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
+            } catch (e: Exception) {
+                TocPreviewResult(
+                    sampleChapterCount = 0,
+                    sampleTitles = emptyList(),
+                    isFullFile = false,
+                    errorMsg = "读取本地文件失败：${e.localizedMessage ?: e.javaClass.simpleName}"
+                )
+            }
+        }
+
+        internal fun previewFromText(
+            sampleText: String,
+            ruleRegex: String?,
+            maxSamples: Int = 5,
+            isFullFile: Boolean = true,
+            fallbackCandidates: List<TxtTocHelper.RuleCandidate>? = null,
+            timeoutMs: Long = PREVIEW_DEFAULT_TIMEOUT_MS
+        ): TocPreviewResult {
+            val limit = maxSamples.coerceAtLeast(0)
+            val normalizedText = sampleText.removePrefix("\uFEFF")
+            val explicitPattern = if (!ruleRegex.isNullOrBlank()) {
+                try {
+                    Pattern.compile(ruleRegex, Pattern.MULTILINE)
+                } catch (e: PatternSyntaxException) {
+                    val detail = e.description?.takeIf { it.isNotBlank() }
+                        ?: e.localizedMessage
+                        ?: e.message
+                        ?: "无效正则"
+                    return TocPreviewResult(
+                        sampleChapterCount = 0,
+                        sampleTitles = emptyList(),
+                        isFullFile = isFullFile,
+                        errorMsg = "正则语法错误：$detail"
+                    )
+                }
+            } else {
+                if (fallbackCandidates.isNullOrEmpty()) {
+                    return TocPreviewResult(0, emptyList(), isFullFile)
+                }
+                null
+            }
+
+            val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1L)
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs)
+
+            val task = Callable<TocPreviewResult> {
+                try {
+                    val pattern = explicitPattern
+                        ?: TxtTocHelper.selectBestRule(normalizedText, fallbackCandidates.orEmpty())
+                        ?: return@Callable TocPreviewResult(0, emptyList(), isFullFile)
+
+                    val matcher = pattern.matcher(BoundedCharSequence(normalizedText, deadlineNanos))
+                    var count = 0
+                    val samples = ArrayList<String>(limit)
+                    var lastTitle: String? = null
+                    var lastMatchEnd = 0
+                    while (matcher.find()) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedException()
+                        }
+                        val rawMatch = matcher.group()
+                        if (TxtTocHelper.isLikelyProseFalsePositive(rawMatch)) {
+                            continue
+                        }
+                        val cleanedTitle = TxtTocHelper.cleanChapterTitle(rawMatch)
+                        if (cleanedTitle.isEmpty()) continue
+                        val prevTitle = lastTitle
+                        val gap = matcher.start() - lastMatchEnd
+                        if (prevTitle != null && gap in 0..8) {
+                            val between = normalizedText.substring(lastMatchEnd, matcher.start())
+                            if (between.isBlank() &&
+                                TxtTocHelper.isDuplicateDoubleHeading(prevTitle, cleanedTitle)
+                            ) {
+                                lastMatchEnd = matcher.end()
+                                continue
+                            }
+                        }
+                        count++
+                        if (samples.size < limit) {
+                            samples.add(cleanedTitle)
+                        }
+                        lastTitle = cleanedTitle
+                        lastMatchEnd = matcher.end()
+                    }
+                    TocPreviewResult(
+                        sampleChapterCount = count,
+                        sampleTitles = samples,
+                        isFullFile = isFullFile,
+                        errorMsg = null
+                    )
+                } catch (_: PreviewAbortedException) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException()
+                    }
+                    TocPreviewResult(
+                        sampleChapterCount = 0,
+                        sampleTitles = emptyList(),
+                        isFullFile = isFullFile,
+                        errorMsg = "正则匹配超时或过于复杂"
+                    )
+                } catch (_: StackOverflowError) {
+                    TocPreviewResult(
+                        sampleChapterCount = 0,
+                        sampleTitles = emptyList(),
+                        isFullFile = isFullFile,
+                        errorMsg = "正则匹配超时或过于复杂"
+                    )
+                }
+            }
+
+            var future: Future<TocPreviewResult>? = null
+            return try {
+                val submitted = previewExecutor.submit(task)
+                future = submitted
+                submitted.get(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                future?.cancel(true)
+                TocPreviewResult(
+                    sampleChapterCount = 0,
+                    sampleTitles = emptyList(),
+                    isFullFile = isFullFile,
+                    errorMsg = "正则匹配超时或过于复杂"
+                )
+            } catch (_: RejectedExecutionException) {
+                TocPreviewResult(
+                    sampleChapterCount = 0,
+                    sampleTitles = emptyList(),
+                    isFullFile = isFullFile,
+                    errorMsg = "正则匹配超时或过于复杂"
+                )
+            } catch (e: InterruptedException) {
+                future?.cancel(true)
+                Thread.currentThread().interrupt()
+                throw e
+            } catch (e: CancellationException) {
+                future?.cancel(true)
+                throw e
+            } catch (e: ExecutionException) {
+                if (e.cause is StackOverflowError || e.cause is PreviewAbortedException) {
+                    TocPreviewResult(
+                        sampleChapterCount = 0,
+                        sampleTitles = emptyList(),
+                        isFullFile = isFullFile,
+                        errorMsg = "正则匹配超时或过于复杂"
+                    )
+                } else {
+                    TocPreviewResult(
+                        sampleChapterCount = 0,
+                        sampleTitles = emptyList(),
+                        isFullFile = isFullFile,
+                        errorMsg = "正则匹配失败：${e.cause?.localizedMessage ?: e.localizedMessage ?: "未知错误"}"
+                    )
+                }
+            }
         }
 
     }
@@ -88,21 +414,6 @@ class TextFile(private var book: Book) {
             }
         }
         return bytesToSkip - remaining
-    }
-
-    private fun readFully(
-        bis: InputStream,
-        buffer: ByteArray,
-        offset: Int = 0,
-        length: Int = buffer.size - offset
-    ): Int {
-        var totalRead = 0
-        while (totalRead < length) {
-            val read = bis.read(buffer, offset + totalRead, length - totalRead)
-            if (read == -1) break
-            totalRead += read
-        }
-        return totalRead
     }
 
     /**

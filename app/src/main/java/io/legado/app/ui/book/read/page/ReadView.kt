@@ -119,6 +119,9 @@ class ReadView(context: Context, attrs: AttributeSet) :
         prevPage.invisible()
         nextPage.invisible()
         curPage.markAsMainView()
+        curPage.setOnFootnoteClickListener { label, content ->
+            callBack.onFootnoteClick(label, content)
+        }
         if (!isInEditMode) {
             upBg()
             setWillNotDraw(false)
@@ -754,5 +757,6 @@ class ReadView(context: Context, attrs: AttributeSet) :
         fun openSearchActivity(searchWord: String?)
         fun upSystemUiVisibility()
         fun sureNewProgress(progress: BookProgress)
+        fun onFootnoteClick(label: String, content: String) {}
     }
 }

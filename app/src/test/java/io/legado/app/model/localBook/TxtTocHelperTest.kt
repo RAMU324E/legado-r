@@ -3,7 +3,9 @@ package io.legado.app.model.localBook
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -256,5 +258,129 @@ class TxtTocHelperTest {
         var pCount = 0
         while (pm.find()) pCount++
         assertEquals(3, pCount)
+    }
+
+    @Test
+    fun previewFromTextCountsChaptersLimitsSamplesAndReportsInvalidRegex() {
+        val filler = "　　这是一段用于测试预览分章的正文段落内容。\n".repeat(10)
+        val sample = buildString {
+            for (i in 1..8) {
+                append("  第${i}章   预览测试标题${i}\n").append(filler)
+            }
+        }
+
+        // 1. Valid regex: counts all 8 chapters, limits sampleTitles to maxSamples (5), cleans titles
+        val validResult = TextFile.previewFromText(
+            sampleText = sample,
+            ruleRegex = "^\\s*第\\d+章.*$",
+            maxSamples = 5,
+            isFullFile = true
+        )
+        assertNull(validResult.errorMsg)
+        assertTrue(validResult.isFullFile)
+        assertEquals(8, validResult.sampleChapterCount)
+        assertEquals(
+            listOf(
+                "第1章 预览测试标题1",
+                "第2章 预览测试标题2",
+                "第3章 预览测试标题3",
+                "第4章 预览测试标题4",
+                "第5章 预览测试标题5",
+            ),
+            validResult.sampleTitles
+        )
+
+        // Custom maxSamples & isFullFile = false
+        val partialResult = TextFile.previewFromText(
+            sampleText = sample,
+            ruleRegex = "^\\s*第\\d+章.*$",
+            maxSamples = 3,
+            isFullFile = false
+        )
+        assertNull(partialResult.errorMsg)
+        assertFalse(partialResult.isFullFile)
+        assertEquals(8, partialResult.sampleChapterCount)
+        assertEquals(3, partialResult.sampleTitles.size)
+
+        // 2. Invalid regex returns errorMsg cleanly without throwing
+        val invalidResult = TextFile.previewFromText(
+            sampleText = sample,
+            ruleRegex = "^第([0-9+章"
+        )
+        assertEquals(0, invalidResult.sampleChapterCount)
+        assertTrue(invalidResult.sampleTitles.isEmpty())
+        assertNotNull(invalidResult.errorMsg)
+        assertTrue(
+            "Expected Chinese regex syntax error prefix, got ${invalidResult.errorMsg}",
+            invalidResult.errorMsg!!.startsWith("正则语法错误：")
+        )
+
+        // 3. Valid regex matching nothing returns 0 hits and no error
+        val zeroResult = TextFile.previewFromText(
+            sampleText = sample,
+            ruleRegex = "^Chapter\\s+\\d+$"
+        )
+        assertNull(zeroResult.errorMsg)
+        assertEquals(0, zeroResult.sampleChapterCount)
+        assertTrue(zeroResult.sampleTitles.isEmpty())
+
+        // 4. Blank regex with fallback candidates auto-detects best rule
+        val rules = loadDefaultEnabledCandidates()
+        val autoResult = TextFile.previewFromText(
+            sampleText = sample,
+            ruleRegex = null,
+            maxSamples = 4,
+            fallbackCandidates = rules
+        )
+        assertNull(autoResult.errorMsg)
+        assertEquals(8, autoResult.sampleChapterCount)
+        assertEquals(4, autoResult.sampleTitles.size)
+    }
+
+    @Test
+    fun previewFromTextStripsBomAndEnforcesTimeoutSafely() {
+        val filler = "　　正文内容测试段落。\n".repeat(6)
+        val bomSample = "\uFEFF第一章 带有BOM的标题\n${filler}第二章 后续章节\n$filler"
+        val bomResult = TextFile.previewFromText(
+            sampleText = bomSample,
+            ruleRegex = "^第[一二三四五六七八九十\\d]+章.*$",
+            maxSamples = 5
+        )
+        assertNull(bomResult.errorMsg)
+        assertEquals(2, bomResult.sampleChapterCount)
+        assertEquals(listOf("第一章 带有BOM的标题", "第二章 后续章节"), bomResult.sampleTitles)
+
+        // Cooperative timeout & interruption on heavy multi-match input (daemon thread exits promptly)
+        val heavySample = "第1章 重复行\n".repeat(200_000)
+        val timeoutResult = TextFile.previewFromText(
+            sampleText = heavySample,
+            ruleRegex = "^.+$",
+            maxSamples = 5,
+            timeoutMs = 10L
+        )
+        assertEquals(0, timeoutResult.sampleChapterCount)
+        assertTrue(timeoutResult.sampleTitles.isEmpty())
+        assertEquals("正则匹配超时或过于复杂", timeoutResult.errorMsg)
+
+        // Single-call catastrophic backtracking ReDoS must abort cleanly without wedging subsequent previews
+        val redosResult = TextFile.previewFromText(
+            sampleText = "a".repeat(80) + "!",
+            ruleRegex = "^.*a.*a.*a.*a.*a.*b$",
+            maxSamples = 5,
+            timeoutMs = 50L
+        )
+        assertEquals(0, redosResult.sampleChapterCount)
+        assertTrue(redosResult.sampleTitles.isEmpty())
+        assertEquals("正则匹配超时或过于复杂", redosResult.errorMsg)
+
+        // Immediately verify previewExecutor recovers cleanly for normal preview
+        val recoveryResult = TextFile.previewFromText(
+            sampleText = bomSample,
+            ruleRegex = "^第[一二三四五六七八九十\\d]+章.*$",
+            maxSamples = 5
+        )
+        assertNull(recoveryResult.errorMsg)
+        assertEquals(2, recoveryResult.sampleChapterCount)
+        assertEquals(listOf("第一章 带有BOM的标题", "第二章 后续章节"), recoveryResult.sampleTitles)
     }
 }

@@ -248,6 +248,18 @@ data class Book(
         return config.ttsEngine
     }
 
+    fun getReadAloudUseRuby(): Boolean {
+        return readConfig?.readAloudUseRuby ?: AppConfig.readAloudUseRuby
+    }
+
+    fun getReadAloudUseRubyOverride(): Boolean? {
+        return readConfig?.readAloudUseRuby
+    }
+
+    fun setReadAloudUseRuby(value: Boolean?) {
+        config.readAloudUseRuby = value
+    }
+
     fun setSplitLongChapter(limitLongContent: Boolean) {
         config.splitLongChapter = limitLongContent
     }
@@ -410,7 +422,8 @@ data class Book(
         var readSimulating: Boolean = false,
         var startDate: LocalDate? = null,
         var startChapter: Int? = null,     // 用户设置的起始章节
-        var dailyChapters: Int = 3    // 用户设置的每日更新章节数
+        var dailyChapters: Int = 3,    // 用户设置的每日更新章节数
+        var readAloudUseRuby: Boolean? = null
     ) : Parcelable
 
     class Converters {

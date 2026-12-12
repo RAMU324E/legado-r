@@ -10,6 +10,7 @@ import android.widget.LinearLayout
 import androidx.lifecycle.lifecycleScope
 import androidx.preference.ListPreference
 import androidx.preference.Preference
+import androidx.preference.PreferenceViewHolder
 import io.legado.app.R
 import io.legado.app.base.BasePrefDialogFragment
 import io.legado.app.constant.EventBus
@@ -18,6 +19,7 @@ import io.legado.app.data.appDb
 import io.legado.app.help.IntentHelp
 import io.legado.app.help.config.AppConfig
 import io.legado.app.lib.dialogs.SelectItem
+import io.legado.app.lib.dialogs.selector
 import io.legado.app.lib.prefs.SwitchPreference
 import io.legado.app.lib.prefs.fragment.PreferenceFragment
 import io.legado.app.lib.theme.UiStyleHelper
@@ -35,6 +37,7 @@ import io.legado.app.utils.postEvent
 import io.legado.app.utils.setEdgeEffectColor
 import io.legado.app.utils.showDialogFragment
 import kotlinx.coroutines.Dispatchers.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -112,6 +115,8 @@ class ReadAloudConfigDialog : BasePrefDialogFragment() {
         SpeakEngineDialog.CallBack,
         SharedPreferences.OnSharedPreferenceChangeListener {
 
+        private val bookReadAloudUseRubyKey = "bookReadAloudUseRuby"
+
         private suspend fun resolveSpeakEngineSummary(): String {
             val defaultSummary = getString(R.string.system_tts)
             val ttsEngine = ReadAloud.ttsEngine ?: return defaultSummary
@@ -127,9 +132,90 @@ class ReadAloudConfigDialog : BasePrefDialogFragment() {
 
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             addPreferencesFromResource(R.xml.pref_config_aloud)
+            setupBookRubyPreference()
             upSpeakEngineSummary()
             findPreference<SwitchPreference>(PreferKey.pauseReadAloudWhilePhoneCalls)?.let {
                 it.isEnabled = AppConfig.ignoreAudioFocus
+            }
+        }
+
+        private fun resolveGlobalRubyModeLabel(): String {
+            return if (AppConfig.readAloudUseRuby) "优先使用注音" else "始终朗读原文"
+        }
+
+        private fun resolveBookRubySummary(): String {
+            return when (ReadBook.book?.getReadAloudUseRubyOverride()) {
+                null -> "跟随全局（当前：${resolveGlobalRubyModeLabel()}）"
+                true -> "优先使用注音"
+                false -> "始终朗读原文"
+            }
+        }
+
+        private fun setupBookRubyPreference() {
+            if (ReadBook.book == null) return
+            val globalRubyPref = findPreference<SwitchPreference>(PreferKey.readAloudUseRuby) ?: return
+            val category = globalRubyPref.parent ?: return
+            if (findPreference<Preference>(bookReadAloudUseRubyKey) != null) {
+                upBookRubySummary()
+                return
+            }
+            val targetIndex = (0 until category.preferenceCount).firstOrNull {
+                category.getPreference(it).key == PreferKey.readAloudUseRuby
+            } ?: return
+            for (i in 0 until category.preferenceCount) {
+                category.getPreference(i).order = if (i <= targetIndex) i else i + 1
+            }
+            val bookRubyPref = object : Preference(requireContext()) {
+                init {
+                    layoutResource = R.layout.view_preference
+                }
+
+                override fun onBindViewHolder(holder: PreferenceViewHolder) {
+                    super.onBindViewHolder(holder)
+                    io.legado.app.lib.prefs.Preference.bindView<View>(
+                        context, holder, icon, title, summary
+                    )
+                }
+            }.apply {
+                key = bookReadAloudUseRubyKey
+                title = "本书朗读注音"
+                summary = resolveBookRubySummary()
+                isPersistent = false
+                isIconSpaceReserved = false
+                order = targetIndex + 1
+            }
+            category.addPreference(bookRubyPref)
+        }
+
+        private fun upBookRubySummary() {
+            findPreference<Preference>(bookReadAloudUseRubyKey)?.summary = resolveBookRubySummary()
+        }
+
+        private fun showBookRubySelector() {
+            val book = ReadBook.book ?: return
+            val items = listOf(
+                "跟随全局（当前：${resolveGlobalRubyModeLabel()}）",
+                "优先使用注音",
+                "始终朗读原文"
+            )
+            requireContext().selector("本书朗读注音", items) { _, index ->
+                val choice: Boolean? = when (index) {
+                    0 -> null
+                    1 -> true
+                    else -> false
+                }
+                if (book.getReadAloudUseRubyOverride() == choice) {
+                    upBookRubySummary()
+                    return@selector
+                }
+                book.setReadAloudUseRuby(choice)
+                upBookRubySummary()
+                lifecycleScope.launch {
+                    withContext(IO + NonCancellable) {
+                        appDb.bookDao.update(book)
+                    }
+                }
+                ReadBook.loadContent(false)
             }
         }
 
@@ -152,6 +238,10 @@ class ReadAloudConfigDialog : BasePrefDialogFragment() {
 
         override fun onPreferenceTreeClick(preference: Preference): Boolean {
             when (preference.key) {
+                bookReadAloudUseRubyKey -> {
+                    showBookRubySelector()
+                    return true
+                }
                 PreferKey.ttsEngine -> showDialogFragment(SpeakEngineDialog())
                 "sysTtsConfig" -> IntentHelp.openTTSSetting()
             }
@@ -170,10 +260,9 @@ class ReadAloudConfigDialog : BasePrefDialogFragment() {
                 }
 
                 PreferKey.readAloudUseRuby -> {
-                    ReadBook.loadContent(false) {
-                        if (BaseReadAloudService.isRun) {
-                            ReadAloud.playByEventBus(play = !BaseReadAloudService.pause)
-                        }
+                    upBookRubySummary()
+                    if (ReadBook.book != null && ReadBook.book?.getReadAloudUseRubyOverride() == null) {
+                        ReadBook.loadContent(false)
                     }
                 }
 

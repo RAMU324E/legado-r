@@ -402,6 +402,10 @@ class PageView(context: Context) : FrameLayout(context) {
         return binding.contentTextView.click(x, y - headerHeight)
     }
 
+    fun setOnFootnoteClickListener(listener: ((label: String, content: String) -> Unit)?) {
+        binding.contentTextView.onFootnoteClickListener = listener
+    }
+
     /**
      * 长按事件
      */

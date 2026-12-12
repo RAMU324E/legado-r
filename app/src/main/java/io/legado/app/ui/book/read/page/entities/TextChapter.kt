@@ -63,6 +63,7 @@ data class TextChapter(
 
     var listener: LayoutProgressListener? = null
 
+    @Volatile
     var isCompleted = false
 
     val paragraphs by lazy {

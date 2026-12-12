@@ -2,10 +2,16 @@ package io.legado.app.ui.book.toc.rule
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Bundle
+import android.text.TextUtils
+import android.util.TypedValue
 import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.appcompat.widget.Toolbar
 import androidx.core.os.bundleOf
 import androidx.fragment.app.viewModels
@@ -19,20 +25,28 @@ import io.legado.app.base.adapter.ItemViewHolder
 import io.legado.app.base.adapter.RecyclerAdapter
 import io.legado.app.constant.AppLog
 import io.legado.app.data.appDb
+import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.TxtTocRule
 import io.legado.app.databinding.DialogEditTextBinding
 import io.legado.app.databinding.DialogTocRegexBinding
 import io.legado.app.databinding.ItemTocRegexBinding
+import io.legado.app.help.config.AppConfig
 import io.legado.app.lib.dialogs.alert
+import io.legado.app.lib.theme.UiStyleHelper
 import io.legado.app.lib.theme.backgroundColor
+import io.legado.app.lib.theme.getPrimaryTextColor
 import io.legado.app.lib.theme.primaryColor
+import io.legado.app.model.localBook.TextFile
+import io.legado.app.model.localBook.TocPreviewResult
 import io.legado.app.ui.association.ImportTxtTocRuleDialog
 import io.legado.app.ui.file.HandleFileContract
 import io.legado.app.ui.qrcode.QrCodeResult
 import io.legado.app.ui.widget.recycler.ItemTouchCallback
 import io.legado.app.ui.widget.recycler.VerticalDivider
 import io.legado.app.utils.ACache
+import io.legado.app.utils.ColorUtils
 import io.legado.app.utils.applyTint
+import io.legado.app.utils.dpToPx
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.launch
 import io.legado.app.utils.setLayout
@@ -41,10 +55,12 @@ import io.legado.app.utils.showHelp
 import io.legado.app.utils.splitNotBlank
 import io.legado.app.utils.viewbindingdelegate.viewBinding
 import kotlinx.coroutines.Dispatchers.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 
 /**
  * txt目录规则
@@ -53,18 +69,31 @@ class TxtTocRuleDialog() : BaseDialogFragment(R.layout.dialog_toc_regex),
     Toolbar.OnMenuItemClickListener,
     TxtTocRuleEditDialog.Callback {
 
-    constructor(tocRegex: String?) : this() {
+    @JvmOverloads
+    constructor(tocRegex: String?, bookUrl: String? = null) : this() {
         arguments = Bundle().apply {
             putString("tocRegex", tocRegex)
+            if (!bookUrl.isNullOrBlank()) {
+                putString("bookUrl", bookUrl)
+            }
         }
     }
 
     private val importTocRuleKey = "tocRuleUrl"
+    private val previewMaxSamples = 5
     private val viewModel: TxtTocRuleViewModel by viewModels()
     private val binding by viewBinding(DialogTocRegexBinding::bind)
     private val adapter by lazy { TocRegexAdapter(requireContext()) }
     var selectedName: String? = null
     private var durRegex: String? = null
+    private var bookUrl: String? = null
+    private var previewBook: Book? = null
+    private var previewBookLoaded = false
+    private var previewJob: Job? = null
+    private var lastPreviewRegex: String? = null
+    private var hasTriggeredInitialPreview = false
+    private var tvPreviewSummary: TextView? = null
+    private var previewSampleViews: List<TextView> = emptyList()
     private val qrCodeResult = registerForActivityResult(QrCodeResult()) {
         it ?: return@registerForActivityResult
         showDialogFragment(ImportTxtTocRuleDialog(it))
@@ -83,6 +112,7 @@ class TxtTocRuleDialog() : BaseDialogFragment(R.layout.dialog_toc_regex),
     override fun onFragmentCreated(view: View, savedInstanceState: Bundle?) {
         binding.toolBar.setBackgroundColor(primaryColor)
         durRegex = arguments?.getString("tocRegex")
+        bookUrl = arguments?.getString("bookUrl")
         binding.toolBar.setTitle(R.string.txt_toc_rule)
         binding.toolBar.inflateMenu(R.menu.txt_toc_rule)
         binding.toolBar.menu.applyTint(requireContext())
@@ -91,7 +121,20 @@ class TxtTocRuleDialog() : BaseDialogFragment(R.layout.dialog_toc_regex),
         initData()
     }
 
+    override fun onDestroyView() {
+        previewJob?.cancel()
+        previewJob = null
+        tvPreviewSummary = null
+        previewSampleViews = emptyList()
+        hasTriggeredInitialPreview = false
+        lastPreviewRegex = null
+        super.onDestroyView()
+    }
+
     private fun initView() = binding.run {
+        if (!bookUrl.isNullOrBlank()) {
+            setupPreviewBanner()
+        }
         recyclerView.addItemDecoration(VerticalDivider(requireContext()))
         recyclerView.adapter = adapter
         val itemTouchCallback = ItemTouchCallback(adapter)
@@ -112,13 +155,157 @@ class TxtTocRuleDialog() : BaseDialogFragment(R.layout.dialog_toc_regex),
         }
     }
 
+    private fun previewPrimaryTextColor(): Int {
+        if (AppConfig.isEInkMode) return Color.BLACK
+        val surfaceColor = UiStyleHelper.tonalSurfaceColor(backgroundColor)
+        return requireContext().getPrimaryTextColor(ColorUtils.isColorLight(surfaceColor))
+    }
+
+    private fun previewSecondaryTextColor(): Int {
+        if (AppConfig.isEInkMode) return Color.BLACK
+        return ColorUtils.withAlpha(previewPrimaryTextColor(), 0.72f)
+    }
+
+    private fun setupPreviewBanner() {
+        val ctx = requireContext()
+        val surfaceColor = UiStyleHelper.tonalSurfaceColor(backgroundColor)
+        val banner = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiStyleHelper.createRoundedCardDrawable(
+                fillColor = surfaceColor,
+                radiusDp = 12f,
+                withStroke = true
+            )
+            val padH = 12.dpToPx()
+            val padV = 8.dpToPx()
+            setPadding(padH, padV, padH, padV)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(12.dpToPx(), 8.dpToPx(), 12.dpToPx(), 4.dpToPx())
+            }
+        }
+
+        val summaryView = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(previewPrimaryTextColor())
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            text = "预览：正在分析前512KB样章..."
+        }
+        banner.addView(
+            summaryView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val secondaryColor = previewSecondaryTextColor()
+        val sampleViews = List(previewMaxSamples) { index ->
+            TextView(ctx).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(secondaryColor)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                visibility = View.GONE
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = if (index == 0) 4.dpToPx() else 2.dpToPx()
+                }
+                banner.addView(this, lp)
+            }
+        }
+
+        tvPreviewSummary = summaryView
+        previewSampleViews = sampleViews
+        binding.root.addView(banner, 1)
+    }
+
+    private fun triggerPreview(ruleRegex: String?, ruleName: String? = null) {
+        val url = bookUrl?.takeIf { it.isNotBlank() } ?: return
+        val summaryView = tvPreviewSummary ?: return
+        previewJob?.cancel()
+        lastPreviewRegex = ruleRegex
+        val labelPrefix = ruleName?.takeIf { it.isNotBlank() }?.let { "预览「$it」：" } ?: "预览："
+        summaryView.setTextColor(previewPrimaryTextColor())
+        summaryView.text = "${labelPrefix}正在分析前512KB..."
+        previewSampleViews.forEach { it.visibility = View.GONE }
+
+        val cachedBook = previewBook
+        val alreadyLoaded = previewBookLoaded
+        previewJob = viewLifecycleOwner.lifecycleScope.launch {
+            val (loadedBook, result) = runInterruptible(IO) {
+                val book = if (alreadyLoaded) {
+                    cachedBook
+                } else {
+                    appDb.bookDao.getBook(url)
+                }
+                val preview = if (book == null) {
+                    TocPreviewResult(0, emptyList(), false, "未找到本地书籍")
+                } else {
+                    TextFile.previewChapters(book, ruleRegex, maxSamples = previewMaxSamples)
+                }
+                book to preview
+            }
+            if (!previewBookLoaded) {
+                previewBook = loadedBook
+                previewBookLoaded = true
+            }
+            renderPreviewResult(result, labelPrefix)
+        }
+    }
+
+    private fun renderPreviewResult(result: TocPreviewResult, labelPrefix: String) {
+        val summaryView = tvPreviewSummary ?: return
+        if (!result.errorMsg.isNullOrBlank()) {
+            val errorColor = when {
+                AppConfig.isEInkMode -> previewPrimaryTextColor()
+                ColorUtils.isColorLight(backgroundColor) -> Color.parseColor("#C62828")
+                else -> Color.parseColor("#EF9A9A")
+            }
+            summaryView.setTextColor(errorColor)
+            summaryView.text = "${labelPrefix}${result.errorMsg}"
+            previewSampleViews.forEach { it.visibility = View.GONE }
+            return
+        }
+        summaryView.setTextColor(previewPrimaryTextColor())
+        summaryView.text = when {
+            result.sampleChapterCount <= 0 -> "${labelPrefix}前512KB 未命中章节（将按字数拆分）"
+            result.isFullFile -> "${labelPrefix}前512KB 命中 ${result.sampleChapterCount} 章（全书）"
+            else -> "${labelPrefix}前512KB 命中 ${result.sampleChapterCount} 章+"
+        }
+        previewSampleViews.forEachIndexed { index, tv ->
+            val title = result.sampleTitles.getOrNull(index)
+            if (title.isNullOrBlank()) {
+                tv.visibility = View.GONE
+            } else {
+                tv.text = "• $title"
+                tv.visibility = View.VISIBLE
+            }
+        }
+    }
+
     private fun initData() {
-        lifecycleScope.launch {
+        viewLifecycleOwner.lifecycleScope.launch {
             appDb.txtTocRuleDao.observeAll().catch {
                 AppLog.put("TXT目录规则对话框获取数据失败\n${it.localizedMessage}", it)
             }.flowOn(IO).conflate().collect { tocRules ->
                 initSelectedName(tocRules)
                 adapter.setItems(tocRules, adapter.diffItemCallBack)
+                if (!bookUrl.isNullOrBlank()) {
+                    val selectedRule = tocRules.firstOrNull { it.name == selectedName }
+                    if (!hasTriggeredInitialPreview) {
+                        hasTriggeredInitialPreview = true
+                        triggerPreview(selectedRule?.rule ?: durRegex, selectedRule?.name)
+                    } else if (selectedRule != null && selectedRule.rule != lastPreviewRegex) {
+                        triggerPreview(selectedRule.rule, selectedRule.name)
+                    }
+                }
             }
         }
     }
@@ -207,6 +394,9 @@ class TxtTocRuleDialog() : BaseDialogFragment(R.layout.dialog_toc_regex),
                 if (oldItem.name != newItem.name) {
                     return false
                 }
+                if (oldItem.rule != newItem.rule) {
+                    return false
+                }
                 if (oldItem.enable != newItem.enable) {
                     return false
                 }
@@ -269,10 +459,22 @@ class TxtTocRuleDialog() : BaseDialogFragment(R.layout.dialog_toc_regex),
 
         override fun registerListener(holder: ItemViewHolder, binding: ItemTocRegexBinding) {
             binding.apply {
+                root.setOnClickListener {
+                    getItem(holder.layoutPosition)?.let { rule ->
+                        if (selectedName != rule.name) {
+                            selectedName = rule.name
+                            updateItems(0, itemCount - 1, bundleOf("upSelect" to null))
+                        }
+                        triggerPreview(rule.rule, rule.name)
+                    }
+                }
                 rbRegexName.setOnUserCheckedChangeListener { isChecked ->
                     if (isChecked) {
-                        selectedName = getItem(holder.layoutPosition)?.name
-                        updateItems(0, itemCount - 1, bundleOf("upSelect" to null))
+                        getItem(holder.layoutPosition)?.let { rule ->
+                            selectedName = rule.name
+                            updateItems(0, itemCount - 1, bundleOf("upSelect" to null))
+                            triggerPreview(rule.rule, rule.name)
+                        }
                     }
                 }
                 swtEnabled.setOnUserCheckedChangeListener { isChecked ->

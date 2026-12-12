@@ -5,9 +5,10 @@ import io.legado.app.data.entities.ReplaceRule
 data class BookContent(
     val sameTitleRemoved: Boolean,
     val textList: List<String>,
-    val rubyList: List<List<RubySpan>> = emptyList(),
     //起效的替换规则
-    val effectiveReplaceRules: List<ReplaceRule>?
+    val effectiveReplaceRules: List<ReplaceRule>?,
+    val rubyList: List<List<RubySpan>> = emptyList(),
+    val footnoteList: List<List<FootnoteSpan>> = emptyList(),
 ) {
 
     override fun toString(): String {

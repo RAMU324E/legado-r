@@ -175,6 +175,19 @@ class EpubFile(var book: Book) {
         val startFragmentId = chapter.startFragmentId
         val endFragmentId = chapter.endFragmentId
         val elements = Elements()
+        val externalDocCache = HashMap<String, Element?>()
+        val externalDocLoader: (String) -> Element? = { resolvedHref ->
+            val key = EpubDomHelper.decodeUriPath(resolvedHref)
+                .replace('\\', '/')
+                .trimStart('/')
+            if (externalDocCache.containsKey(key)) {
+                externalDocCache[key]
+            } else {
+                val loaded = loadExternalBody(key)
+                externalDocCache[key] = loaded
+                loaded
+            }
+        }
         var findChapterFirstSource = false
         val includeNextChapterResource = !endFragmentId.isNullOrBlank()
         /*一些书籍依靠href索引的resource会包含多个章节，需要依靠fragmentId来截取到当前章节的内容*/
@@ -190,7 +203,14 @@ class EpubFile(var book: Book) {
                     null
                 }
                 elements.add(
-                    getBody(res, startFragmentId, firstEndFragmentId, splitStart, splitEnd)
+                    getBody(
+                        res,
+                        startFragmentId,
+                        firstEndFragmentId,
+                        splitStart,
+                        splitEnd,
+                        externalDocLoader,
+                    )
                 )
                 // 二次拆章仅读取当前单个资源，或者已经遍历到下一章节的内容时停止
                 if (splitStart != null || (!isLastChapter && res.href == nextChapterFirstResourceHref)) break
@@ -198,12 +218,12 @@ class EpubFile(var book: Book) {
             }
             if (nextChapterFirstResourceHref != res.href) {
                 // 其余部分
-                elements.add(getBody(res, null, null))
+                elements.add(getBody(res, null, null, externalDocLoader = externalDocLoader))
             } else {
                 // 下一章节的第一个xhtml
                 if (includeNextChapterResource) {
                     //有Fragment 则添加到上一章节
-                    elements.add(getBody(res, null, endFragmentId))
+                    elements.add(getBody(res, null, endFragmentId, externalDocLoader = externalDocLoader))
                 }
                 break
             }
@@ -240,16 +260,48 @@ class EpubFile(var book: Book) {
         return EpubDomHelper.unescapeTextKeepingImgTags(HtmlFormatter.formatKeepImg(html))
     }
 
+    private fun loadExternalBody(resolvedHref: String): Element? {
+        val resources = epubBook?.resources ?: return null
+        val normalizedHref = resolvedHref.replace('\\', '/').trimStart('/')
+        val res = resources.getByHref(normalizedHref)
+            ?: resources.all.firstOrNull {
+                EpubDomHelper.decodeUriPath(it.href)
+                    .replace('\\', '/')
+                    .trimStart('/')
+                    .equals(normalizedHref, ignoreCase = true)
+            }
+            ?: return null
+        if (!isHtmlResource(res)) return null
+        return runCatching {
+            Jsoup.parse(String(res.data, resourceCharset(res))).body().apply {
+                select("script, style").remove()
+            }
+        }.getOrNull()
+    }
+
+    private fun isHtmlResource(res: Resource): Boolean {
+        val mt = res.mediaType?.name?.trim()
+        if (!mt.isNullOrEmpty()) {
+            if (mt.startsWith("image/", ignoreCase = true)) return false
+            return mt.contains("htm", ignoreCase = true) || mt.contains("xml", ignoreCase = true)
+        }
+        val ext = res.href.substringBefore('#').substringBefore('?')
+            .substringAfterLast('.', "")
+            .lowercase()
+        return ext == "xhtml" || ext == "html" || ext == "htm" || ext == "xml"
+    }
+
     private fun getBody(
         res: Resource,
         startFragmentId: String?,
         endFragmentId: String?,
         splitStart: Int? = null,
         splitEnd: Int? = null,
+        externalDocLoader: ((String) -> Element?)? = null,
     ): Element {
         // Jsoup可能会修复不规范的xhtml文件 解析处理后再获取
-        var bodyElement = Jsoup.parse(String(res.data, resourceCharset(res))).body()
-        bodyElement.select("script, style").remove()
+        val fullBody = Jsoup.parse(String(res.data, resourceCharset(res))).body()
+        fullBody.select("script, style").remove()
 
         /**
          * 仅在确认为封面/扉页且正文无大段文字时替换为 cover.jpeg，
@@ -259,15 +311,15 @@ class EpubFile(var book: Book) {
             && endFragmentId.isNullOrBlank()
             && splitStart == null
             && epubBook?.coverImage != null
-            && EpubDomHelper.isCoverPage(res.href, bodyElement)
+            && EpubDomHelper.isCoverPage(res.href, fullBody)
         ) {
             return Jsoup.parseBodyFragment("<img src=\"cover.jpeg\" />")
         }
 
-        bodyElement = if (splitStart != null && splitEnd != null) {
-            EpubDomHelper.extractBlockIndexRange(bodyElement, splitStart, splitEnd)
+        val bodyElement = if (splitStart != null && splitEnd != null) {
+            EpubDomHelper.extractBlockIndexRange(fullBody, splitStart, splitEnd)
         } else {
-            EpubDomHelper.extractBodyRange(bodyElement, startFragmentId, endFragmentId)
+            EpubDomHelper.extractBodyRange(fullBody, startFragmentId, endFragmentId)
         }
 
         /*选择去除正文中的H标签，部分书籍标题与阅读标题重复待优化*/
@@ -278,6 +330,12 @@ class EpubFile(var book: Book) {
                 //getElementsMatchingOwnText(chapter.title)?.remove()
             }
         }
+        EpubDomHelper.encodeFootnotes(
+            doc = bodyElement,
+            currentHref = res.href,
+            externalDocLoader = externalDocLoader,
+            fallbackSameDoc = fullBody.takeIf { it !== bodyElement },
+        )
         bodyElement.select("image").forEach {
             val imgHref = it.attr("xlink:href").ifBlank { it.attr("href") }
             it.tagName("img", Parser.NamespaceHtml)

@@ -84,18 +84,23 @@ object BookController {
         return bytes
     }
 
-    private data class WebRubySpan(val s: Int, val e: Int, val r: String)
-    private data class WebParagraph(val text: String, val ruby: List<WebRubySpan>)
-    private data class WebChapterPayload(val title: String, val paragraphs: List<WebParagraph>)
-
-    private fun buildWebChapterPayload(title: String, bookContent: BookContent): WebChapterPayload {
-        val paragraphs = ArrayList<WebParagraph>(bookContent.textList.size)
+    private fun buildWebChapterPayload(title: String, bookContent: BookContent): Map<String, Any> {
+        val paragraphs = ArrayList<Map<String, Any>>(bookContent.textList.size)
         for (i in bookContent.textList.indices) {
-            val spans = bookContent.rubyList.getOrNull(i).orEmpty()
-                .map { WebRubySpan(it.start, it.end, it.ruby) }
-            paragraphs.add(WebParagraph(bookContent.textList[i], spans))
+            val rubySpans = bookContent.rubyList.getOrNull(i).orEmpty()
+                .map { mapOf("s" to it.start, "e" to it.end, "r" to it.ruby) }
+            val footnotes = bookContent.footnoteList.getOrNull(i).orEmpty()
+            val paraMap = LinkedHashMap<String, Any>(3)
+            paraMap["text"] = bookContent.textList[i]
+            paraMap["ruby"] = rubySpans
+            if (footnotes.isNotEmpty()) {
+                paraMap["footnotes"] = footnotes.map {
+                    mapOf("s" to it.start, "e" to it.end, "l" to it.label, "c" to it.content)
+                }
+            }
+            paragraphs.add(paraMap)
         }
-        return WebChapterPayload(title, paragraphs)
+        return mapOf("title" to title, "paragraphs" to paragraphs)
     }
 
     /**

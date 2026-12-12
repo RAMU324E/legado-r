@@ -155,7 +155,9 @@ class ContentProcessor private constructor(
             }
             if (reSegment && book.getReSegment()) {
                 //重新分段
-                mContent = ContentHelp.reSegment(mContent, chapter.title)
+                val masked = FootnoteText.mask(mContent)
+                val segmented = ContentHelp.reSegment(masked.text, chapter.title)
+                mContent = FootnoteText.unmask(segmented, masked.tokens)
             }
             if (chineseConvert) {
                 //简繁转换
@@ -173,36 +175,38 @@ class ContentProcessor private constructor(
                 if (rules.isNotEmpty()) {
                     //替换
                     effectiveReplaceRules = arrayListOf()
-                    mContent = trimLinesFast(mContent)
+                    val masked = FootnoteText.mask(mContent)
+                    var workingContent = trimLinesFast(masked.text)
                     rules.forEach { item ->
                         if (item.pattern.isEmpty()) {
                             return@forEach
                         }
                         try {
                             if (item.isRegex) {
-                                val tmp = mContent.replace(
+                                val tmp = workingContent.replace(
                                     item.regex,
                                     item.replacement,
                                     item.getValidTimeoutMillisecond()
                                 )
-                                if (tmp !== mContent && (tmp.length != mContent.length || tmp != mContent)) {
+                                if (tmp !== workingContent && (tmp.length != workingContent.length || tmp != workingContent)) {
                                     effectiveReplaceRules.add(item)
-                                    mContent = tmp
+                                    workingContent = tmp
                                 }
-                            } else if (item.pattern != item.replacement && mContent.indexOf(item.pattern) >= 0) {
-                                mContent = mContent.replace(item.pattern, item.replacement)
+                            } else if (item.pattern != item.replacement && workingContent.indexOf(item.pattern) >= 0) {
+                                workingContent = workingContent.replace(item.pattern, item.replacement)
                                 effectiveReplaceRules.add(item)
                             }
                         } catch (e: RegexTimeoutException) {
                             item.isEnabled = false
                             appDb.replaceRuleDao.update(item)
-                            mContent = item.name + e.stackTraceStr
+                            workingContent = item.name + e.stackTraceStr
                         } catch (_: CancellationException) {
                         } catch (e: Exception) {
-                            AppLog.put("替换净化: 规则 ${item.name}替换出错.\n${mContent}", e)
+                            AppLog.put("替换净化: 规则 ${item.name}替换出错.\n${workingContent}", e)
                             appCtx.toastOnUi("替换净化: 规则 ${item.name}替换出错")
                         }
                     }
+                    mContent = FootnoteText.unmask(workingContent, masked.tokens)
                 }
             }
         }
@@ -218,6 +222,7 @@ class ContentProcessor private constructor(
         }
         val contents = arrayListOf<String>()
         val rubyList = arrayListOf<List<RubySpan>>()
+        val footnoteList = arrayListOf<List<FootnoteSpan>>()
         val indent = ReadBookConfig.paragraphIndent
         val len = mContent.length
         var lineStart = 0
@@ -241,20 +246,27 @@ class ContentProcessor private constructor(
                 } else {
                     "$indent$paragraph"
                 }
-                if (text.indexOf('\uE000') >= 0) {
-                    RubyText.parse(text).let {
-                        contents.add(it.text)
-                        rubyList.add(it.spans)
-                    }
+                if (text.indexOf('\uE000') >= 0 || FootnoteText.hasMarkers(text)) {
+                    val parsed = FootnoteText.parseCombined(text)
+                    contents.add(parsed.text)
+                    rubyList.add(parsed.rubySpans)
+                    footnoteList.add(parsed.footnoteSpans)
                 } else {
                     contents.add(text)
                     rubyList.add(emptyList())
+                    footnoteList.add(emptyList())
                 }
             }
             if (nl == -1) break
             lineStart = nl + 1
         }
-        return BookContent(sameTitleRemoved, contents, rubyList, effectiveReplaceRules)
+        return BookContent(
+            sameTitleRemoved = sameTitleRemoved,
+            textList = contents,
+            effectiveReplaceRules = effectiveReplaceRules,
+            rubyList = rubyList,
+            footnoteList = footnoteList,
+        )
     }
 
 }

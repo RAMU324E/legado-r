@@ -508,9 +508,10 @@
   }
 
   .reader-main {
-    max-width: 740px;
+    max-width: var(--reader-width, 740px);
     margin: 0 auto;
     padding: 36px 24px 96px;
+    transition: max-width 0.18s ease;
   }
   .chapter-heading {
     font-family: Georgia, "Noto Serif SC", "Songti SC", serif;
@@ -563,6 +564,46 @@
     letter-spacing: 0;
   }
   .chapter-body.hide-ruby rt { display: none; }
+  .chapter-body .fn-ref {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: super;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    font-size: 0.62em;
+    font-weight: 600;
+    line-height: 1;
+    min-width: 1.55em;
+    height: 1.55em;
+    padding: 0 0.42em;
+    margin: 0 0.14em;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(168, 68, 50, 0.24);
+    text-indent: 0;
+    letter-spacing: 0;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+  }
+  [data-theme="dark"] .chapter-body .fn-ref {
+    border-color: rgba(201, 130, 107, 0.32);
+  }
+  .chapter-body .fn-ref:hover {
+    background: var(--accent);
+    color: #FFFFFF;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .chapter-body .fn-ref:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+  .chapter-body .fn-ref:active {
+    transform: scale(0.94);
+  }
 
   .chapter-nav {
     margin-top: 44px;
@@ -874,6 +915,37 @@
     transition: width 0.15s ease;
   }
 
+  /* Footnote Modal Card */
+  .footnote-card {
+    width: 480px;
+    max-height: 82vh;
+    display: flex;
+    flex-direction: column;
+  }
+  .footnote-body {
+    min-height: 0;
+    flex: 1;
+  }
+  .footnote-content {
+    max-height: min(52vh, 360px);
+    overflow-y: auto;
+    padding: 14px 16px;
+    border-radius: 14px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 14.5px;
+    line-height: 1.75;
+    color: var(--fg);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .footnote-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+  }
+
   /* Floating Read-Aloud Bar (20dp rounded card aligned with mobile ReadR) */
   .tts-bar {
     position: fixed;
@@ -1139,6 +1211,14 @@
             </div>
           </div>
           <div class="panel-row">
+            <span class="panel-label">页宽</span>
+            <div class="seg-group" id="pageWidthGroup">
+              <button class="seg-btn" data-pw="narrow">窄</button>
+              <button class="seg-btn" data-pw="standard">标准</button>
+              <button class="seg-btn" data-pw="wide">宽</button>
+            </div>
+          </div>
+          <div class="panel-row">
             <span class="panel-label">日文振假名</span>
             <button id="rubyToggle" class="toggle-pill on" aria-label="日文振假名开关"></button>
           </div>
@@ -1201,6 +1281,28 @@
   </div>
 </div>
 
+<!-- Footnote Modal -->
+<div id="footnoteBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="footnoteTitle">
+  <div id="footnoteModal" class="modal-card footnote-card">
+    <div class="modal-head">
+      <span id="footnoteTitle" class="modal-title">注释</span>
+      <button id="closeFootnoteBtn" type="button" class="icon-btn" aria-label="关闭注释">
+        <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body footnote-body">
+      <div id="footnoteContent" class="footnote-content"></div>
+      <div class="footnote-actions">
+        <button id="copyFootnoteBtn" type="button" class="action-btn">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>复制</span>
+        </button>
+        <button id="footnoteDoneBtn" type="button" class="action-btn primary">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Floating TTS Player Bar -->
 <div id="ttsBar" class="tts-bar hidden">
   <div class="tts-meta-row">
@@ -1234,6 +1336,29 @@
 <script>
 (() => {
   const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const PAGE_WIDTHS = { narrow: '640px', standard: '740px', wide: '900px' };
+  const VALID_THEMES = new Set(['paper', 'white', 'sepia', 'dark']);
+  const VALID_LINE_HEIGHTS = new Set(['1.65', '1.9', '2.2']);
+  const VALID_FONT_FAMILIES = new Set(['serif', 'sans']);
+  const VALID_LAYOUTS = new Set(['list', 'grid']);
+
+  function normalizePageWidth(val) {
+    if (val === 'narrow' || val === '640' || val === '640px') return 'narrow';
+    if (val === 'wide' || val === '900' || val === '900px') return 'wide';
+    return 'standard';
+  }
+
+  const hadLocalPrefsAtStartup = Boolean(
+    localStorage.getItem('readr_config_updated_at') ||
+    localStorage.getItem('readr_theme') ||
+    localStorage.getItem('readr_font_size') ||
+    localStorage.getItem('readr_line_height') ||
+    localStorage.getItem('readr_font_family') ||
+    localStorage.getItem('readr_page_width') ||
+    localStorage.getItem('readr_ruby') ||
+    localStorage.getItem('readr_layout')
+  );
+
   const state = {
     books: [],
     filter: 'all',
@@ -1242,6 +1367,7 @@
     fontSize: Math.min(30, Math.max(14, parseInt(localStorage.getItem('readr_font_size') || '19', 10) || 19)),
     lineHeight: localStorage.getItem('readr_line_height') || '1.9',
     fontFamily: localStorage.getItem('readr_font_family') || 'serif',
+    pageWidth: normalizePageWidth(localStorage.getItem('readr_page_width') || 'standard'),
     showRuby: localStorage.getItem('readr_ruby') !== '0',
     book: null,
     chapters: [],
@@ -1299,8 +1425,20 @@
   const tocSearchInput = $('tocSearchInput');
   const uploadBackdrop = $('uploadBackdrop');
   const uploadList = $('uploadList');
+  const footnoteBackdrop = $('footnoteBackdrop');
+  const footnoteModal = $('footnoteModal');
+  const footnoteTitle = $('footnoteTitle');
+  const footnoteContent = $('footnoteContent');
   const chapterBody = $('chapterBody');
   const toastEl = $('toast');
+
+  let currentFootnoteText = '';
+  let remoteConfigBase = {};
+  let remoteConfigReady = false;
+  let configSyncTimer = null;
+  let userModifiedConfig = false;
+  let remoteConfigInitPromise = null;
+  let localConfigUpdatedAt = Number(localStorage.getItem('readr_config_updated_at') || '0') || 0;
 
   let toastTimer = null;
   function showToast(msg) {
@@ -1342,6 +1480,15 @@
     });
   }
 
+  function applyPageWidth() {
+    state.pageWidth = normalizePageWidth(state.pageWidth);
+    document.documentElement.style.setProperty('--reader-width', PAGE_WIDTHS[state.pageWidth] || PAGE_WIDTHS.standard);
+    localStorage.setItem('readr_page_width', state.pageWidth);
+    document.querySelectorAll('#pageWidthGroup .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.pw === state.pageWidth);
+    });
+  }
+
   function applyRuby() {
     chapterBody.classList.toggle('hide-ruby', !state.showRuby);
     $('rubyToggle').classList.toggle('on', state.showRuby);
@@ -1352,6 +1499,140 @@
     localStorage.setItem('readr_layout', state.layout);
     $('layoutMenuLabel').textContent = state.layout === 'list' ? '切换封面视图' : '切换列表视图';
     renderShelf();
+  }
+
+  function buildReadrWebConfig(updatedAt) {
+    return {
+      theme: state.theme,
+      fontSize: state.fontSize,
+      lineHeight: state.lineHeight,
+      fontFamily: state.fontFamily,
+      pageWidth: state.pageWidth,
+      showRuby: state.showRuby,
+      layout: state.layout,
+      updatedAt
+    };
+  }
+
+  async function loadRemoteConfig(hadLocalPrefs, skipApply = false) {
+    try {
+      const res = await fetch('/getReadConfig');
+      if (!res.ok) return;
+      const json = await res.json();
+      if (!json || typeof json !== 'object') return;
+      if (!json.isSuccess) {
+        remoteConfigBase = {};
+        remoteConfigReady = true;
+        return;
+      }
+
+      const raw = json.data;
+      let parsed = {};
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed) {
+          const decoded = JSON.parse(trimmed);
+          if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+            parsed = decoded;
+          }
+        }
+      } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        parsed = raw;
+      }
+      remoteConfigBase = parsed;
+      remoteConfigReady = true;
+
+      if (skipApply || userModifiedConfig) return;
+      const webCfg = parsed.readrWeb;
+      if (!webCfg || typeof webCfg !== 'object' || Array.isArray(webCfg)) return;
+
+      const remoteUpdatedAt = Number(webCfg.updatedAt || 0) || 0;
+      const shouldApply = !hadLocalPrefs || (remoteUpdatedAt > localConfigUpdatedAt);
+      if (!shouldApply) return;
+
+      let layoutChanged = false;
+      if (VALID_THEMES.has(webCfg.theme)) {
+        state.theme = webCfg.theme;
+      }
+      if (webCfg.fontSize !== undefined && Number.isFinite(Number(webCfg.fontSize))) {
+        state.fontSize = Math.min(30, Math.max(14, Math.round(Number(webCfg.fontSize))));
+      }
+      const lh = String(webCfg.lineHeight || '');
+      if (VALID_LINE_HEIGHTS.has(lh)) {
+        state.lineHeight = lh;
+      }
+      if (VALID_FONT_FAMILIES.has(webCfg.fontFamily)) {
+        state.fontFamily = webCfg.fontFamily;
+      }
+      if (typeof webCfg.pageWidth === 'string' && webCfg.pageWidth) {
+        state.pageWidth = normalizePageWidth(webCfg.pageWidth);
+      }
+      if (typeof webCfg.showRuby === 'boolean') {
+        state.showRuby = webCfg.showRuby;
+      }
+      if (VALID_LAYOUTS.has(webCfg.layout) && webCfg.layout !== state.layout) {
+        state.layout = webCfg.layout;
+        layoutChanged = true;
+      }
+
+      if (remoteUpdatedAt > 0) {
+        localConfigUpdatedAt = remoteUpdatedAt;
+        localStorage.setItem('readr_config_updated_at', String(remoteUpdatedAt));
+      }
+
+      applyTheme(state.theme);
+      applyTypography();
+      applyPageWidth();
+      applyRuby();
+      localStorage.setItem('readr_layout', state.layout);
+      $('layoutMenuLabel').textContent = state.layout === 'list' ? '切换封面视图' : '切换列表视图';
+      if (layoutChanged && state.books.length) {
+        renderShelf();
+      }
+    } catch (_) {}
+  }
+
+  async function pushRemoteConfig(useKeepalive = false) {
+    if (!useKeepalive) {
+      if (remoteConfigInitPromise) {
+        try { await remoteConfigInitPromise; } catch (_) {}
+      }
+      if (!remoteConfigReady) {
+        await loadRemoteConfig(true, true);
+      }
+    }
+    if (!remoteConfigReady) return;
+    const payload = Object.assign({}, remoteConfigBase, {
+      readrWeb: buildReadrWebConfig(localConfigUpdatedAt)
+    });
+    remoteConfigBase = payload;
+    try {
+      await fetch('/saveReadConfig', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        keepalive: !!useKeepalive,
+        body: JSON.stringify(payload)
+      });
+    } catch (_) {}
+  }
+
+  function scheduleConfigSync() {
+    userModifiedConfig = true;
+    localConfigUpdatedAt = Math.max(Date.now(), localConfigUpdatedAt + 1);
+    localStorage.setItem('readr_config_updated_at', String(localConfigUpdatedAt));
+    clearTimeout(configSyncTimer);
+    configSyncTimer = setTimeout(() => {
+      configSyncTimer = null;
+      pushRemoteConfig(false);
+    }, 600);
+  }
+
+  function flushPendingConfigSync() {
+    if (configSyncTimer) {
+      clearTimeout(configSyncTimer);
+      configSyncTimer = null;
+      pushRemoteConfig(true);
+    }
   }
 
   async function apiGet(path, signal) {
@@ -1622,34 +1903,177 @@
     return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
-  function buildRubyParagraph(text, rubies) {
+  function buildFormattedParagraph(text, rubies, footnotes) {
     const p = document.createElement('p');
-    if (!rubies || !rubies.length) {
-      p.textContent = text;
+    const src = String(text || '');
+    const fnSpans = [];
+    if (Array.isArray(footnotes) && footnotes.length) {
+      for (const fn of footnotes) {
+        if (!fn || fn.s == null || fn.e == null) continue;
+        const rawS = Number(fn.s);
+        const rawE = Number(fn.e);
+        if (!Number.isFinite(rawS) || !Number.isFinite(rawE) || rawE < rawS) continue;
+        if (rawE < 0 || rawS > src.length) continue;
+        const s = Math.max(0, Math.min(src.length, rawS));
+        const e = Math.max(s, Math.min(src.length, rawE));
+        const rawMarker = src.slice(s, e).trim();
+        const label = (fn.l != null && String(fn.l).trim()) ? String(fn.l).trim() : (rawMarker || '注');
+        if (e > s || (e === s && label)) {
+          fnSpans.push({
+            kind: 'fn',
+            s,
+            e,
+            l: label,
+            c: fn.c != null ? String(fn.c) : '',
+            marker: rawMarker || label
+          });
+        }
+      }
+    }
+    const rubySpans = [];
+    if (Array.isArray(rubies) && rubies.length) {
+      for (const rb of rubies) {
+        if (!rb || !rb.r || rb.s == null || rb.e == null) continue;
+        const rawS = Number(rb.s);
+        const rawE = Number(rb.e);
+        if (!Number.isFinite(rawS) || !Number.isFinite(rawE) || rawE <= rawS) continue;
+        if (rawE < 0 || rawS > src.length) continue;
+        const s = Math.max(0, Math.min(src.length, rawS));
+        const e = Math.max(s, Math.min(src.length, rawE));
+        if (e <= s) continue;
+        const overlapsFn = fnSpans.some((fn) => fn.e > fn.s && s < fn.e && e > fn.s);
+        if (!overlapsFn) {
+          rubySpans.push({ kind: 'ruby', s, e, r: String(rb.r) });
+        }
+      }
+    }
+    if (!fnSpans.length && !rubySpans.length) {
+      p.textContent = src;
       return p;
     }
-    const sorted = rubies.slice().sort((a, b) => a.s - b.s);
+    const tokens = fnSpans.concat(rubySpans).sort((a, b) => {
+      if (a.s !== b.s) return a.s - b.s;
+      if (a.kind !== b.kind) return a.kind === 'fn' ? -1 : 1;
+      return a.e - b.e;
+    });
+
     let cursor = 0;
-    for (const span of sorted) {
-      const s = Math.max(cursor, span.s);
-      const e = Math.min(text.length, span.e);
-      if (s > cursor) {
-        p.appendChild(document.createTextNode(text.slice(cursor, s)));
-      }
-      if (e > s && span.r) {
-        const ruby = document.createElement('ruby');
-        ruby.appendChild(document.createTextNode(text.slice(s, e)));
-        const rt = document.createElement('rt');
-        rt.textContent = span.r;
-        ruby.appendChild(rt);
-        p.appendChild(ruby);
-        cursor = e;
+    for (const token of tokens) {
+      if (token.kind === 'fn') {
+        if (token.e > token.s && token.e <= cursor) continue;
+        const s = Math.max(cursor, token.s);
+        const e = Math.max(s, token.e);
+        if (s > cursor) {
+          p.appendChild(document.createTextNode(src.slice(cursor, s)));
+        }
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'fn-ref';
+        btn.dataset.label = token.l;
+        btn.dataset.content = token.c;
+        btn.textContent = token.marker;
+        btn.title = '查看注释：' + token.l;
+        btn.setAttribute('aria-label', '查看注释 ' + token.l);
+        p.appendChild(btn);
+        cursor = Math.max(cursor, e);
+      } else {
+        if (token.e <= cursor) continue;
+        const s = Math.max(cursor, token.s);
+        const e = token.e;
+        if (s > cursor) {
+          p.appendChild(document.createTextNode(src.slice(cursor, s)));
+        }
+        if (e > s) {
+          const ruby = document.createElement('ruby');
+          ruby.appendChild(document.createTextNode(src.slice(s, e)));
+          const rt = document.createElement('rt');
+          rt.textContent = token.r;
+          ruby.appendChild(rt);
+          p.appendChild(ruby);
+          cursor = e;
+        }
       }
     }
-    if (cursor < text.length) {
-      p.appendChild(document.createTextNode(text.slice(cursor)));
+    if (cursor < src.length) {
+      p.appendChild(document.createTextNode(src.slice(cursor)));
     }
     return p;
+  }
+
+  function stripFootnoteSpans(text, footnotes) {
+    const src = String(text || '');
+    if (!Array.isArray(footnotes) || !footnotes.length) return src;
+    const ranges = [];
+    for (const fn of footnotes) {
+      if (!fn || fn.s == null || fn.e == null) continue;
+      const rawS = Number(fn.s);
+      const rawE = Number(fn.e);
+      if (!Number.isFinite(rawS) || !Number.isFinite(rawE) || rawE < rawS) continue;
+      if (rawE < 0 || rawS > src.length) continue;
+      const s = Math.max(0, Math.min(src.length, rawS));
+      const e = Math.max(0, Math.min(src.length, rawE));
+      if (e > s) {
+        ranges.push({ s, e });
+      }
+    }
+    if (!ranges.length) return src;
+    ranges.sort((a, b) => a.s - b.s);
+    let out = '';
+    let cursor = 0;
+    for (const r of ranges) {
+      if (r.e <= cursor) continue;
+      if (r.s > cursor) out += src.slice(cursor, r.s);
+      cursor = Math.max(cursor, r.e);
+    }
+    if (cursor < src.length) out += src.slice(cursor);
+    return out;
+  }
+
+  function openFootnoteModal(label, content) {
+    const cleanLabel = String(label || '').trim();
+    const cleanContent = String(content || '').trim();
+    currentFootnoteText = cleanContent;
+    footnoteTitle.textContent = cleanLabel ? ('注释 · ' + cleanLabel) : '注释';
+    footnoteContent.textContent = cleanContent || '暂无注释内容';
+    footnoteContent.scrollTop = 0;
+    moreMenu.classList.add('hidden');
+    appearancePanel.classList.add('hidden');
+    footnoteBackdrop.classList.remove('hidden');
+  }
+
+  function closeFootnoteModal() {
+    footnoteBackdrop.classList.add('hidden');
+  }
+
+  async function copyFootnoteContent() {
+    if (!currentFootnoteText) {
+      showToast('暂无可复制的注释内容');
+      return;
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(currentFootnoteText);
+        showToast('已复制注释');
+        return;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = currentFootnoteText;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '0';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, ta.value.length);
+      const ok = document.execCommand('copy');
+      ta.remove();
+      showToast(ok ? '已复制注释' : '复制失败');
+    } catch (_) {
+      showToast('复制失败');
+    }
   }
 
   function splitForTts(text, maxChars = 260) {
@@ -1722,13 +2146,14 @@
         continue;
       }
 
-      const p = buildRubyParagraph(raw, para.ruby);
+      const p = buildFormattedParagraph(raw, para.ruby, para.footnotes);
       const pIdx = state.paraEls.length;
       p.dataset.paraIdx = String(pIdx);
       state.paraEls.push(p);
       state.paraOffsets.push(charOffset);
       charOffset += raw.length + 1;
-      const cleanChunks = splitForTts(trimmed);
+      const ttsText = stripFootnoteSpans(raw, para.footnotes).trim();
+      const cleanChunks = splitForTts(ttsText);
       for (const piece of cleanChunks) {
         state.speakUnits.push({ pIdx, text: piece });
       }
@@ -1854,6 +2279,7 @@
     state.paraOffsets = [];
     state.speakUnits = [];
     clearTimeout(scrollSaveTimer);
+    closeFootnoteModal();
     resetTtsForChapterChange();
 
     const chap = state.chapters[index];
@@ -1980,6 +2406,7 @@
     state.openToken++;
     state.chapToken++;
     state.loadingChap = false;
+    closeFootnoteModal();
     closeTtsBar();
     readerView.classList.add('hidden');
     shelfView.classList.remove('hidden');
@@ -2515,6 +2942,7 @@
   };
   $('quickThemeBtn').onclick = () => {
     applyTheme(state.theme === 'dark' ? 'paper' : 'dark');
+    scheduleConfigSync();
   };
   $('moreMenuBtn').onclick = (e) => {
     e.stopPropagation();
@@ -2524,6 +2952,7 @@
     moreMenu.classList.add('hidden');
     state.layout = state.layout === 'list' ? 'grid' : 'list';
     applyLayout();
+    scheduleConfigSync();
   };
   $('refreshShelfBtn').onclick = () => {
     moreMenu.classList.add('hidden');
@@ -2609,7 +3038,22 @@
     }
     playTtsUnit(tts.unitIdx);
   };
+  /* Footnote modal events */
+  $('closeFootnoteBtn').onclick = closeFootnoteModal;
+  $('footnoteDoneBtn').onclick = closeFootnoteModal;
+  $('copyFootnoteBtn').onclick = copyFootnoteContent;
+  footnoteModal.onclick = (e) => e.stopPropagation();
+  footnoteBackdrop.onclick = (e) => {
+    if (e.target === footnoteBackdrop) closeFootnoteModal();
+  };
+
   chapterBody.addEventListener('click', (e) => {
+    const fnBtn = e.target.closest('.fn-ref');
+    if (fnBtn) {
+      e.stopPropagation();
+      openFootnoteModal(fnBtn.dataset.label || '', fnBtn.dataset.content || '');
+      return;
+    }
     if (!tts.open) return;
     const p = e.target.closest('p[data-para-idx]');
     if (!p) return;
@@ -2633,31 +3077,46 @@
   };
   appearancePanel.onclick = (e) => e.stopPropagation();
   document.querySelectorAll('#readerThemes .theme-chip').forEach((btn) => {
-    btn.onclick = () => applyTheme(btn.dataset.t);
+    btn.onclick = () => {
+      applyTheme(btn.dataset.t);
+      scheduleConfigSync();
+    };
   });
   $('fontMinus').onclick = () => {
     state.fontSize = Math.max(14, state.fontSize - 1);
     applyTypography();
+    scheduleConfigSync();
   };
   $('fontPlus').onclick = () => {
     state.fontSize = Math.min(30, state.fontSize + 1);
     applyTypography();
+    scheduleConfigSync();
   };
   $('lineHeightGroup').addEventListener('click', (e) => {
     const btn = e.target.closest('.seg-btn');
     if (!btn) return;
     state.lineHeight = btn.dataset.lh;
     applyTypography();
+    scheduleConfigSync();
   });
   $('fontFamilyGroup').addEventListener('click', (e) => {
     const btn = e.target.closest('.seg-btn');
     if (!btn) return;
     state.fontFamily = btn.dataset.ff;
     applyTypography();
+    scheduleConfigSync();
+  });
+  $('pageWidthGroup').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    state.pageWidth = btn.dataset.pw;
+    applyPageWidth();
+    scheduleConfigSync();
   });
   $('rubyToggle').onclick = () => {
     state.showRuby = !state.showRuby;
     applyRuby();
+    scheduleConfigSync();
     showToast(state.showRuby ? '已开启振假名显示' : '已隐藏振假名');
   };
 
@@ -2670,13 +3129,15 @@
   /* Keyboard shortcuts */
   document.addEventListener('keydown', (e) => {
     if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) return;
-    if (e.code === 'Space' && tts.open && !readerView.classList.contains('hidden')) {
+    if (e.code === 'Space' && tts.open && !readerView.classList.contains('hidden') && footnoteBackdrop.classList.contains('hidden')) {
       e.preventDefault();
       toggleTtsPlayPause();
       return;
     }
     if (e.key === 'Escape') {
-      if (!uploadBackdrop.classList.contains('hidden')) {
+      if (!footnoteBackdrop.classList.contains('hidden')) {
+        closeFootnoteModal();
+      } else if (!uploadBackdrop.classList.contains('hidden')) {
         uploadBackdrop.classList.add('hidden');
       } else if (!tocBackdrop.classList.contains('hidden')) {
         tocBackdrop.classList.add('hidden');
@@ -2687,7 +3148,7 @@
       }
       return;
     }
-    if (readerView.classList.contains('hidden') || !tocBackdrop.classList.contains('hidden')) return;
+    if (readerView.classList.contains('hidden') || !tocBackdrop.classList.contains('hidden') || !footnoteBackdrop.classList.contains('hidden')) return;
     if (e.key === 'ArrowLeft') loadChapter(state.chapIndex - 1, true);
     else if (e.key === 'ArrowRight') loadChapter(state.chapIndex + 1, true);
   });
@@ -2697,10 +3158,12 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       flushCurrentProgress(true);
+      flushPendingConfigSync();
     }
   });
   const handlePageExit = () => {
     flushCurrentProgress(true);
+    flushPendingConfigSync();
     clearSleepTimer();
     stopTtsAudioOnly();
     clearTtsCache();
@@ -2711,8 +3174,10 @@
 
   applyTheme(state.theme);
   applyTypography();
+  applyPageWidth();
   applyRuby();
   applyLayout();
+  remoteConfigInitPromise = loadRemoteConfig(hadLocalPrefsAtStartup);
   loadShelf(false);
 })();
 </script>
